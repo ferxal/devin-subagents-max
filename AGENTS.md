@@ -1,0 +1,23 @@
+# Agent notes
+
+## Build & test
+
+- `npm install` once (deps: `@modelcontextprotocol/sdk`, `zod`; dev: `typescript`).
+- `npm run build` — `tsc` → `dist/` (tests import from `dist/`, always rebuild first).
+- `npm test` — `node --test "test/*.test.mjs"` against `test/fake-acp.mjs`, a scripted fake ACP agent; no real Devin credentials needed.
+- `npm run smoke` / `npm run e2e` — need a real authenticated `devin` CLI.
+
+## Windows quirks
+
+- `t.after` hooks in `test/bridge.test.mjs` run in **registration order**. Cleanup that deletes a temp dir must be registered *after* `ctl.close()`/`SessionDb.close()` hooks, or Windows file locking fails with `EPERM`. `rmSync` calls use `maxRetries`/`retryDelay` for slow child teardown.
+- Do not run node with `--test-force-exit` + `--test-name-pattern` on this suite — pending waits report spurious "event loop already resolved" failures. Run the whole file instead.
+- A stray `nul` file in the repo root is a Windows redirect artifact; safe to delete.
+
+## Architecture pointers
+
+- `src/index.ts` — MCP server, tool registration, `inbox` piggyback on every result.
+- `src/controller.ts` — orchestration: account pool (`accounts` config → one `AcpClient`/`devin acp` process each), spawn account pick (fewest active turns, round-robin ties, `maxConcurrentPerAccount` cap, default 4), turn queueing, permission routing.
+- `src/acp.ts` — single-child ACP JSON-RPC client; `session/prompt` intentionally has no RPC timeout.
+- `src/registry.ts` — name→session registry + `.devin-subagents.json` persistence (records `account` per session).
+- `src/sessiondb.ts` — flips `hidden=1` in each account's `sessions.db` (path resolved per account env).
+- Config is strict-schema JSON only (`devin-subagents.config.json` or `--config`); no env vars are read as bridge settings.

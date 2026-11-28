@@ -10,5 +10,16 @@
   "hideFromSessionList": true,
   "reportTool": true,
   "autoNotify": true,
-  "reportHint": true
+  "reportHint": true,
+  "maxConcurrentPerAccount": 4,
+  "accounts": {
+    "work": {
+      "env": { "WINDSURF_API_KEY": "..." },
+      "maxConcurrent": 4
+    },
+    "personal": {
+      "env": { "APPDATA": "C:/devin-profiles/personal" }
+    }
+  },
+  "defaultAccount": "work"
 }

@@ -30,7 +30,6 @@ const FAKE = fileURLToPath(new URL("./fake-acp.mjs", import.meta.url));
 
 function makeCtl(t, opts = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "subagents-test-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const logs = [];
   const ctl = new Controller({
     command: process.execPath,
@@ -49,9 +48,23 @@ function makeCtl(t, opts = {}) {
     reportTool: opts.reportTool,
     autoNotify: opts.autoNotify,
     reportHint: opts.reportHint,
+    accounts: opts.accounts,
+    defaultAccount: opts.defaultAccount,
+    maxConcurrentPerAccount: opts.maxConcurrentPerAccount,
     onLog: (l) => logs.push(l),
   });
+  // after-hooks run in registration order: kill the agent children first,
+  // then remove the dir — on Windows a live child's cwd locks the folder
+  // (EPERM) and SIGTERM teardown needs a beat to release it.
   t.after(() => ctl.close());
+  t.after(() =>
+    rmSync(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 50,
+      retryDelay: 100,
+    }),
+  );
   return { ctl, dir, logs };
 }
 
@@ -590,6 +603,7 @@ test("config: defaults when no file; cwd default file picked up", async (t) => {
     reportTool: true,
     autoNotify: true,
     reportHint: true,
+    maxConcurrentPerAccount: 4,
   });
   assert.equal(d.specified.size, 0);
   // default file in cwd is auto-discovered
@@ -1237,15 +1251,21 @@ test("resume preserves the session's own model/mode (agent reload + cross-bridge
   assert.equal(r2.status, "idle");
   assert.equal(ctl2.models("k").model, "swe-2-medium");
   assert.equal(ctl2.models("k").mode, "bypass");
+  // close eagerly: t.after hooks run in registration order, so the dir
+  // cleanup registered by makeCtl would otherwise run while ctl2's agent
+  // child still holds the folder (EPERM on Windows). close() is idempotent.
+  ctl2.close();
 });
 
 // ---------- sessions.hidden marking (sessiondb) ----------
 
 const { DatabaseSync } = await import("node:sqlite").catch(() => ({}));
 
+// NOTE: callers must register their own rmSync AFTER any SessionDb/Controller
+// close hooks — after-hooks run in registration order and an open sqlite
+// handle or agent child locks the dir on Windows (EPERM).
 function makeSessionDbFile(t, cols = "id TEXT PRIMARY KEY, hidden INTEGER NOT NULL DEFAULT 0") {
   const dir = mkdtempSync(path.join(tmpdir(), "subagents-sdb-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = path.join(dir, "sessions.db");
   if (DatabaseSync) {
     const db = new DatabaseSync(dbPath);
@@ -1257,9 +1277,12 @@ function makeSessionDbFile(t, cols = "id TEXT PRIMARY KEY, hidden INTEGER NOT NU
 
 test("sessiondb: markHidden flips flag, is idempotent, tolerates missing rows", async (t) => {
   if (!DatabaseSync) return t.skip("node:sqlite unavailable");
-  const { dbPath } = makeSessionDbFile(t);
+  const { dir, dbPath } = makeSessionDbFile(t);
   const sdb = new SessionDb(dbPath);
   t.after(() => sdb.close());
+  t.after(() =>
+    rmSync(dir, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 }),
+  );
   const seed = new DatabaseSync(dbPath);
   seed.prepare("INSERT INTO sessions (id, hidden) VALUES (?, 0)").run("sess-1");
   seed.prepare("INSERT INTO sessions (id, hidden) VALUES (?, 0)").run("sess-2");
@@ -1280,27 +1303,44 @@ test("sessiondb: markHidden flips flag, is idempotent, tolerates missing rows", 
 
 test("sessiondb: missing file never creates one; missing column disables cleanly", async (t) => {
   if (!DatabaseSync) return t.skip("node:sqlite unavailable");
-  const { dir } = makeSessionDbFile(t);
-  const absent = path.join(dir, "nope.db");
+  const { dir: dir1 } = makeSessionDbFile(t);
+  const absent = path.join(dir1, "nope.db");
   const logs = [];
   const s1 = new SessionDb(absent, (l) => logs.push(l));
   assert.deepEqual(s1.markHidden(["x"]), []);
   assert.equal(existsSync(absent), false, "must not create devin's db file");
   assert.ok(logs.some((l) => /not found/.test(l)));
 
-  const { dbPath } = makeSessionDbFile(t, "id TEXT PRIMARY KEY"); // no hidden col
+  const { dir: dir2, dbPath } = makeSessionDbFile(t, "id TEXT PRIMARY KEY"); // no hidden col
   const s2 = new SessionDb(dbPath, (l) => logs.push(l));
   assert.deepEqual(s2.markHidden(["x"]), []);
   assert.ok(logs.some((l) => /disabled/.test(l)));
+  t.after(() => s1.close());
+  t.after(() => s2.close());
+  for (const d of [dir1, dir2]) {
+    t.after(() =>
+      rmSync(d, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 }),
+    );
+  }
 });
 
 test("hiding: spawned session flips to hidden once its row persists", async (t) => {
   if (!DatabaseSync) return t.skip("node:sqlite unavailable");
-  const { dbPath } = makeSessionDbFile(t);
+  const { dir: sdbDir, dbPath } = makeSessionDbFile(t);
   const { ctl } = makeCtl(t, {
     hideFromSessionList: true,
     sessionDbPath: dbPath,
   });
+  // registered after makeCtl's hooks so the controller's session DB is
+  // closed (via ctl.close) before this dir is removed
+  t.after(() =>
+    rmSync(sdbDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 50,
+      retryDelay: 100,
+    }),
+  );
   const r = await ctl.spawn("h", "hi");
   // devin persists the row lazily (first prompt) — pre-row it stays pending
   let listed = await ctl.list();
@@ -1345,6 +1385,166 @@ test("config: hideFromSessionList/sessionDbPath parsing", async (t) => {
   };
   assert.throws(() => loadBridgeConfig(w('{"hideFromSessionList": "yes"}'), dir), /boolean/);
   assert.throws(() => loadBridgeConfig(w('{"sessionDbPath": 5}'), dir), /non-empty/);
+});
+
+test("config: accounts parsing, defaults and strict validation", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "subagents-cfg-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const w = (obj) => {
+    writeFileSync(path.join(dir, "x.json"), obj);
+    return ["--config", path.join(dir, "x.json")];
+  };
+  const good = loadBridgeConfig(
+    w(
+      JSON.stringify({
+        accounts: {
+          work: {
+            env: { WINDSURF_API_KEY: "k", APPDATA: "C:/prof/work" },
+            args: ["acp", "--model", "opus"],
+            maxConcurrent: 2,
+          },
+          personal: { sessionDbPath: "db/p.db" },
+        },
+        defaultAccount: "work",
+        maxConcurrentPerAccount: 8,
+      }),
+    ),
+    dir,
+  );
+  assert.deepEqual(Object.keys(good.config.accounts), ["work", "personal"]);
+  assert.equal(good.config.accounts.work.env.WINDSURF_API_KEY, "k");
+  assert.equal(good.config.accounts.work.maxConcurrent, 2);
+  assert.equal(good.config.accounts.personal.sessionDbPath, path.join(dir, "db", "p.db"));
+  assert.equal(good.config.defaultAccount, "work");
+  assert.equal(good.config.maxConcurrentPerAccount, 8);
+
+  assert.throws(
+    () => loadBridgeConfig(w(JSON.stringify({ accounts: { "bad name!": {} } })), dir),
+    /accounts key/,
+  );
+  assert.throws(
+    () => loadBridgeConfig(w(JSON.stringify({ accounts: { a: { bogus: 1 } } })), dir),
+    /unknown key/,
+  );
+  assert.throws(
+    () => loadBridgeConfig(w(JSON.stringify({ accounts: { a: { env: { "1BAD": "x" } } } })), dir),
+    /env-var name/,
+  );
+  assert.throws(
+    () => loadBridgeConfig(
+      w(JSON.stringify({ accounts: { a: {} }, defaultAccount: "ghost" })),
+      dir,
+    ),
+    /not a key of accounts/,
+  );
+  assert.throws(
+    () => loadBridgeConfig(w(JSON.stringify({ maxConcurrentPerAccount: 0 })), dir),
+    /integer >= 1/,
+  );
+});
+
+// ---------- multi-account pool ----------
+
+test("accounts: cap distributes sessions; list exposes per-account state", async (t) => {
+  const { ctl } = makeCtl(t, {
+    accounts: { accA: {}, accB: {} },
+    maxConcurrentPerAccount: 1,
+  });
+  await ctl.spawn("h1", "[[hang]]");
+  await ctl.spawn("h2", "[[hang]]");
+  const a1 = ctl.registry.get("h1").account;
+  const a2 = ctl.registry.get("h2").account;
+  assert.notEqual(a1, a2, "two accounts => the two running sessions split");
+  // both accounts saturated (cap=1, one running turn each)
+  await assert.rejects(
+    () => ctl.spawn("h3", "[[hang]]"),
+    /concurrency limit/,
+  );
+  // freeing a slot lets the next spawn reuse that account
+  ctl.stop("h1");
+  const r = await ctl.spawn("h3", "hi");
+  assert.equal(r.account, a1);
+  await untilDone(ctl, "h3");
+  const l = await ctl.list();
+  assert.equal(l.agentAlive, true);
+  assert.deepEqual(
+    l.accounts.map((a) => a.account).sort(),
+    ["accA", "accB"],
+  );
+  assert.ok(l.accounts.every((a) => a.alive));
+  assert.ok(l.subagents.every((s) => typeof s.account === "string"));
+});
+
+test("accounts: per-account env reaches only its own agent process", async (t) => {
+  const { ctl, dir } = makeCtl(t, {
+    accounts: {
+      // relative paths resolve against each agent child's cwd (= dir)
+      accA: { env: { FAKE_ACP_PARAM_LOG: "logA.jsonl" } },
+      accB: { env: { FAKE_ACP_PARAM_LOG: "logB.jsonl" } },
+    },
+  });
+  await ctl.spawn("e1", "hi");
+  await untilDone(ctl, "e1");
+  await ctl.spawn("e2", "hi");
+  await untilDone(ctl, "e2");
+  // round-robin over two idle accounts: first -> accA, second -> accB
+  assert.equal(ctl.registry.get("e1").account, "accA");
+  assert.equal(ctl.registry.get("e2").account, "accB");
+  // each account's fake agent only exists because its own env spawned it;
+  // the param log proves session/new went through that process
+  const logA = path.join(dir, "logA.jsonl");
+  const logB = path.join(dir, "logB.jsonl");
+  assert.ok(existsSync(logA), "accA agent should have logged session/new");
+  assert.ok(existsSync(logB), "accB agent should have logged session/new");
+  assert.ok(readFileSync(logA, "utf8").includes('"session/new"'));
+  assert.ok(readFileSync(logB, "utf8").includes('"session/new"'));
+});
+
+test("accounts: persisted sessions resume on their original account", async (t) => {
+  const accounts = { accA: {}, accB: {} };
+  const { ctl, dir } = makeCtl(t, { accounts });
+  await ctl.spawn("p", "hi");
+  await untilDone(ctl, "p");
+  const acct = ctl.registry.get("p").account;
+  ctl.stop("p"); // persists name -> {sessionId, cwd, account}
+
+  // simulate a bridge restart: fresh Controller over the same state file
+  const ctl2 = new Controller({
+    command: process.execPath,
+    args: [FAKE],
+    cwd: dir,
+    env: {},
+    statePath: path.join(dir, "state.json"),
+    permission: "auto",
+    rpcTimeoutMs: 2000,
+    hideFromSessionList: false,
+    accounts,
+    onLog: () => {},
+  });
+  t.after(() => ctl2.close());
+  const r = await ctl2.resume("p");
+  assert.equal(r.status, "idle");
+  assert.equal(ctl2.registry.get("p").account, acct);
+  ctl2.close(); // before makeCtl's dir cleanup (after-hooks run in order)
+});
+
+test("accounts: agent exit kills only that account's sessions", async (t) => {
+  const { ctl } = makeCtl(t, {
+    accounts: { accA: {}, accB: {} },
+    maxConcurrentPerAccount: 4,
+  });
+  await ctl.spawn("da", "[[sleep:300]]");
+  await ctl.spawn("db", "[[sleep:300]]");
+  const acctA = ctl.registry.get("da").account;
+  const other = acctA === "accA" ? "accB" : "accA";
+  const victim = ctl.registry.get("da");
+  const survivor = ctl.registry.get("db");
+  assert.equal(survivor.account, other);
+  ctl.accountClients.get(acctA).client.kill();
+  await untilStatus(ctl, "da", "dead");
+  // the other account's session is untouched
+  assert.notEqual(ctl.registry.get("db").status, "dead");
+  assert.equal(victim.account, acctA);
 });
 
 // ---------- parent notifications (report tool + notify hub) ----------

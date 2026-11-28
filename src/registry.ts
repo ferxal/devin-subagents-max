@@ -22,6 +22,8 @@ export interface BufferedEvent {
 
 export interface SubSession {
   name: string;
+  /** account whose `devin acp` process owns this session */
+  account: string;
   sessionId: string; // "" while status === "starting"
   cwd: string;
   status: SubStatus;
@@ -65,7 +67,13 @@ const REPORT_LOG_CAP = 64;
 interface StateFile {
   sessions: Record<
     string,
-    { sessionId: string; cwd: string; mode?: string; model?: string }
+    {
+      sessionId: string;
+      cwd: string;
+      mode?: string;
+      model?: string;
+      account?: string;
+    }
   >;
 }
 
@@ -88,7 +96,13 @@ export class Registry {
   /** sessions persisted by earlier bridge runs, for `resume`. */
   persisted(): Record<
     string,
-    { sessionId: string; cwd: string; mode?: string; model?: string }
+    {
+      sessionId: string;
+      cwd: string;
+      mode?: string;
+      model?: string;
+      account?: string;
+    }
   > {
     try {
       if (!existsSync(this.statePath)) return {};
@@ -114,12 +128,13 @@ export class Registry {
    * Synchronously reserve a name before any await, so two concurrent
    * spawn/resume calls can never both win it.
    */
-  claim(name: string): SubSession {
+  claim(name: string, account = "default"): SubSession {
     if (this.sessions.has(name)) {
       throw new Error(`subagent "${name}" already exists`);
     }
     const s: SubSession = {
       name,
+      account,
       sessionId: "",
       cwd: "",
       status: "starting",
@@ -173,8 +188,9 @@ export class Registry {
     for (const w of s.waiters) w();
   }
 
-  markAllDead(code?: number | null): void {
+  markAllDead(code?: number | null, account?: string): void {
     for (const s of this.sessions.values()) {
+      if (account !== undefined && s.account !== account) continue;
       if (s.status === "dead") continue;
       const droppedQueue = s.queue.length;
       s.status = "dead";
@@ -310,6 +326,7 @@ export class Registry {
         sessions[s.name] = {
           sessionId: s.sessionId,
           cwd: s.cwd,
+          account: s.account,
           ...(s.currentMode ? { mode: s.currentMode } : {}),
           ...(s.currentModel ? { model: s.currentModel } : {}),
         };

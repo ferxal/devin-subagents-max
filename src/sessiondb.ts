@@ -32,15 +32,19 @@ export class SessionDb {
     private onLog?: (line: string) => void,
   ) {}
 
-  /** devin's session DB location for this platform. */
-  static defaultPath(): string {
+  /**
+   * devin's session DB location for this platform. `env` is the account
+   * child's effective environment — a profile-dir account that redirects
+   * APPDATA/XDG_DATA_HOME gets its own sessions.db under that root.
+   */
+  static defaultPath(env: NodeJS.ProcessEnv = process.env): string {
     const home = homedir();
     const base =
       process.platform === "darwin"
         ? path.join(home, "Library", "Application Support")
         : process.platform === "win32"
-          ? (process.env.APPDATA ?? path.join(home, "AppData", "Roaming"))
-          : (process.env.XDG_DATA_HOME ?? path.join(home, ".local", "share"));
+          ? (env.APPDATA ?? path.join(home, "AppData", "Roaming"))
+          : (env.XDG_DATA_HOME ?? path.join(home, ".local", "share"));
     return path.join(base, "devin", "cli", "sessions.db");
   }
 

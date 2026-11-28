@@ -91,7 +91,7 @@ wait("coder-auth", 240000)                      # blocks until attention is need
 
 | Tool | Description |
 | --- | --- |
-| `spawn(name, task, cwd?, mode?, model?)` | Launch a Devin subagent asynchronously; returns `{status: "running"}` immediately. |
+| `spawn(name, task, cwd?, mode?, model?)` | Launch a Devin subagent asynchronously; returns `{status: "running"}` immediately plus the assigned `account`. |
 | `wait(name, timeout_ms?)` | Block until attention is needed (`done`, `report`, `permission`, `timeout`, `stopped`, `dead`, `cancelled`). On `done`, carries full `output` text. |
 | `send(name, text)` | Append follow-up instructions. Queued FIFO during an active turn; strictly serialized per session. |
 | `poll(name, wait_ms?, since?, detail?, limit?)` | Inspect state: `detail="inspect"` (default) for persistent live snapshot; `detail="logs"` for paged chronological event stream. |
@@ -124,6 +124,29 @@ Optional. Place `devin-subagents.config.json` in the server's working directory 
 | `reportTool` | `true` | Inject `report(message)` checkpoint tool into subagents. |
 | `autoNotify` | `true` | Automatically enqueue completion and permission events into the `inbox` field. |
 | `reportHint` | `true` | Append a hint to the spawn prompt informing the subagent of the `report` tool. |
+| `accounts` | — | Named Devin accounts; each gets its own `devin acp` process. See [Multi-account](#multi-account). |
+| `defaultAccount` | first `accounts` key / `"default"` | Account for sessions persisted before `accounts` existed. |
+| `maxConcurrentPerAccount` | `4` | Cap on sessions with a turn in flight per account. |
+
+### Multi-account
+
+Each entry in `accounts` is an isolated `devin acp` child process — one Devin login per account. `spawn` assigns sessions automatically: the account with the fewest in-flight turns wins, ties rotate round-robin, and accounts at their cap are skipped. The chosen account is returned in the spawn result and shown by `list`/`poll`.
+
+```json
+{
+  "accounts": {
+    "work":     { "env": { "WINDSURF_API_KEY": "..." } },
+    "personal": { "env": { "APPDATA": "C:/devin-profiles/personal" } }
+  }
+}
+```
+
+Credentials per account, either style (or both):
+
+- **`env`** — injected into that account's agent process only. `WINDSURF_API_KEY` (or `DEVIN_API_KEY`) works directly; redirecting `APPDATA` (Windows) / `XDG_DATA_HOME` (Linux/macOS) to a per-account directory gives it an isolated `devin auth login` profile — credentials, session DB and MCP config all stay separate.
+- Per-account `command`/`args`/`sessionDbPath`/`maxConcurrent` overrides are supported; anything omitted falls back to the top-level values (`sessionDbPath` falls back to the account's own data dir, not the global one).
+
+Without `accounts`, the bridge behaves exactly as before: a single implicit `default` account from the top-level `command`/`args`. Persisted sessions keep their account across bridge restarts; resuming a session whose account is no longer configured fails with a clear error.
 
 Full example: `devin-subagents.config.example.json`.
 

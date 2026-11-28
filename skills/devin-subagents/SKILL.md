@@ -9,7 +9,7 @@ The `devin` MCP server exposes Devin ACP sessions as subagents. `spawn` is async
 
 ## Core workflow
 
-1. `spawn(name, task, cwd?, mode?, model?)` — returns at once; the subagent works in the background. Write the task self-contained: goal, constraints, verification expected. Pass the intended project's absolute `cwd`; an MCP installed through a plugin may itself run from the plugin directory, which is not the desired worktree.
+1. `spawn(name, task, cwd?, mode?, model?)` — returns at once; the subagent works in the background and is auto-assigned to a Devin account (see `account` in the result and in `list`/`poll`). Write the task self-contained: goal, constraints, verification expected. Pass the intended project's absolute `cwd`; an MCP installed through a plugin may itself run from the plugin directory, which is not the desired worktree.
 2. Pick the wait strategy by what **you** have left to do — never probe the harness for its wake semantics:
    - Work remains (other subagents, your own tasks)? Don't freeze the turn: put `wait` in the harness's background-task mechanism if it offers one, or just keep working — pending notices also ride the `inbox` field of every tool result.
    - Nothing left? Call `wait` directly and let it block until a `wake` fires; a frozen turn costs nothing when waiting is all you're doing.

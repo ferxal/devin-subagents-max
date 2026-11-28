@@ -91,7 +91,7 @@ wait("coder-auth", 240000)                # 阻塞直到需要关注
 
 | 工具 | 说明 |
 | --- | --- |
-| `spawn(name, task, cwd?, mode?, model?)` | 异步启动 Devin 子代理，立即返回 `{status: "running"}`。 |
+| `spawn(name, task, cwd?, mode?, model?)` | 异步启动 Devin 子代理，立即返回 `{status: "running"}` 及分配到的 `account`。 |
 | `wait(name, timeout_ms?)` | 阻塞等待子代理事件（`done`、`report`、`permission`、`timeout`、`stopped`、`dead`、`cancelled`）；`done` 直接附带 `output` 完整文本。 |
 | `send(name, text)` | 追加后续指令。turn 进行中进入 FIFO 队列排队，会话内严格串行执行。 |
 | `poll(name, wait_ms?, since?, detail?, limit?)` | 状态观察：`detail="inspect"`（默认）获取实时快照；`detail="logs"` 分页读取时序事件流。 |
@@ -124,6 +124,29 @@ wait("coder-auth", 240000)                # 阻塞直到需要关注
 | `reportTool` | `true` | 为子代理注入 `report(message)` 进度汇报工具。 |
 | `autoNotify` | `true` | 完成通知与权限请求事件自动进入 `inbox` 捎带返回。 |
 | `reportHint` | `true` | spawn 时在任务末尾追加提示，告知子代理可以使用 `report` 工具。 |
+| `accounts` | — | 命名 Devin 账号；每个账号独立一个 `devin acp` 进程，见[多账号](#多账号)。 |
+| `defaultAccount` | `accounts` 首个键 / `"default"` | 为 `accounts` 出现前持久化的会话指定账号。 |
+| `maxConcurrentPerAccount` | `4` | 每个账号同时进行中（有 turn 在跑）的会话数上限。 |
+
+### 多账号
+
+`accounts` 中每个条目都是一个隔离的 `devin acp` 子进程——一个 Devin 登录对应一个账号。`spawn` 自动分配：选在跑 turn 最少的账号，并列时轮询；达到上限的账号跳过。所选账号会出现在 spawn 返回值、`list` 和 `poll` 输出中。
+
+```json
+{
+  "accounts": {
+    "work":     { "env": { "WINDSURF_API_KEY": "..." } },
+    "personal": { "env": { "APPDATA": "C:/devin-profiles/personal" } }
+  }
+}
+```
+
+每个账号的凭证，两种方式均可（也可叠加）：
+
+- **`env`** — 只注入该账号的 agent 进程。`WINDSURF_API_KEY`（或 `DEVIN_API_KEY`）可直接使用；将 `APPDATA`（Windows）/ `XDG_DATA_HOME`（Linux/macOS）重定向到每账号独立目录，则该目录充当独立的 `devin auth login` profile——凭证、会话 DB、MCP 配置完全隔离。
+- 每个账号还可单独覆盖 `command`/`args`/`sessionDbPath`/`maxConcurrent`；未写的字段回退到顶层配置（`sessionDbPath` 回退到该账号自己的数据目录，而非全局值）。
+
+不配置 `accounts` 时行为与之前完全一致：由顶层 `command`/`args` 构成单个隐式 `default` 账号。已持久化的会话跨桥重启保留各自账号；若其账号已从配置中移除，`resume` 会给出明确报错。
 
 完整模板参考 `devin-subagents.config.example.json`。
 

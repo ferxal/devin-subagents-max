@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AcpClient, type Json, type PermissionRequest } from "./acp.js";
+import type { AccountSpec } from "./config.js";
 import { projectEvents } from "./project.js";
 import { buildSnapshot } from "./observe.js";
 import { Registry, type SubSession } from "./registry.js";
@@ -13,6 +14,12 @@ export interface ControllerConfig {
   args: string[];
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  /** named Devin accounts; each is backed by its own `devin acp` process */
+  accounts?: Record<string, AccountSpec>;
+  /** account for sessions persisted before `accounts` existed */
+  defaultAccount?: string;
+  /** per-account cap on sessions with a turn in flight (default 4) */
+  maxConcurrentPerAccount?: number;
   statePath: string;
   /** auto = pick allow_once; always = pick allow_always; operator = queue for permission */
   permission: "auto" | "always" | "operator";
@@ -108,17 +115,37 @@ function vId(id: string, what: string): void {
   }
 }
 
+/** resolved per-account launch spec (defaults already applied) */
+interface AccountLaunch {
+  command: string;
+  args: string[];
+  env?: NodeJS.ProcessEnv;
+  sessionDbPath?: string;
+  maxConcurrent: number;
+}
+
+interface AccountRuntime {
+  launch: AccountLaunch;
+  client: AcpClient;
+  /** lazily opened session DB for this account's data dir */
+  sessionDb?: SessionDb;
+  /** last-advertised agent-level caps seen on this account's sessions */
+  modes?: string[];
+  models?: string[];
+  mode?: string;
+  model?: string;
+}
+
 export class Controller {
-  readonly acp: AcpClient;
+  /** account runtimes keyed by account name (insertion order = spawn order) */
+  private accounts = new Map<string, AccountRuntime>();
+  /** account used for persisted sessions recorded without one */
+  private defaultAccount: string;
+  /** round-robin cursor for tie-breaking account picks */
+  private rrOffset = 0;
   readonly registry: Registry;
-  /** last-advertised agent-level capabilities (any session) */
-  private agentModes?: string[];
-  private agentModels?: string[];
-  private agentMode?: string;
-  private agentModel?: string;
-  private sessionDb?: SessionDb;
-  /** session ids offered to sessionDb but not yet confirmed hidden */
-  private hiddenPending = new Set<string>();
+  /** account -> session ids offered to sessionDb but not yet confirmed hidden */
+  private hiddenPending = new Map<string, Set<string>>();
   /** session ids confirmed hidden (by us or already flagged) */
   private hiddenDone = new Set<string>();
   /** subagent-originated notices → parent session (inbox piggyback) */
@@ -140,55 +167,192 @@ export class Controller {
       bufferCap: cfg.bufferCap,
       onLog: cfg.onLog,
     });
-    this.acp = new AcpClient({
-      command: cfg.command,
-      args: cfg.args,
-      cwd: cfg.cwd,
-      env: cfg.env,
-      rpcTimeoutMs: cfg.rpcTimeoutMs,
-    });
-    this.acp.onSessionUpdate = ({ sessionId, update }) => {
-      const s = this.bySessionId(sessionId);
-      if (!s) return;
-      const kind =
-        typeof update.sessionUpdate === "string"
-          ? update.sessionUpdate
-          : "update";
-      if (kind === "current_mode_update" && update.currentModeId !== undefined) {
-        s.currentMode = String(update.currentModeId);
-      }
-      if (kind === "config_option_update") {
-        this.applyConfigOptions(s, update);
-      }
-      this.registry.append(s.name, kind, update);
-    };
-    this.acp.onPermissionRequest = (req) => this.handlePermission(req);
-    this.acp.onAgentExit = (code) => this.registry.markAllDead(code);
-    this.acp.onLog =
-      cfg.onLog ?? ((line) => process.stderr.write(`[devin] ${line}\n`));
-    if (cfg.hideFromSessionList) {
-      this.sessionDb = new SessionDb(
-        cfg.sessionDbPath ?? SessionDb.defaultPath(),
-        cfg.onLog,
-      );
+    for (const [name, launch] of this.accountLaunches()) {
+      const client = new AcpClient({
+        command: launch.command,
+        args: launch.args,
+        cwd: cfg.cwd,
+        env: launch.env,
+        rpcTimeoutMs: cfg.rpcTimeoutMs,
+      });
+      client.onSessionUpdate = ({ sessionId, update }) =>
+        this.handleSessionUpdate(sessionId, update);
+      client.onPermissionRequest = (req) => this.handlePermission(client, req);
+      // only this account's sessions die with its process — other
+      // accounts' agents are independent children
+      client.onAgentExit = (code) => this.registry.markAllDead(code, name);
+      client.onLog =
+        cfg.onLog ?? ((line) => process.stderr.write(`[devin] ${line}\n`));
+      this.accounts.set(name, { launch, client });
     }
+    this.defaultAccount =
+      cfg.defaultAccount ??
+      (cfg.accounts && Object.keys(cfg.accounts).length
+        ? Object.keys(cfg.accounts)[0]
+        : "default");
   }
 
   /**
-   * Offer a session id for hiding; rows persist lazily (first prompt), so
-   * unconfirmed ids stay pending and every flushHidden() call retries.
+   * Single-account view kept for callers/tests that predate the pool:
+   * the default account's client. Prefer clientFor(session).
    */
-  private trackHidden(sessionId: string): void {
-    if (!this.sessionDb || this.hiddenDone.has(sessionId)) return;
-    this.hiddenPending.add(sessionId);
+  get acp(): AcpClient {
+    return this.clientForAccount(this.defaultAccount);
+  }
+
+  /** All account runtimes (name -> client/spec), in spawn order. */
+  get accountClients(): ReadonlyMap<string, AccountRuntime> {
+    return this.accounts;
+  }
+
+  /**
+   * Resolve the launch spec for every configured account. With no
+   * `accounts` block this is a single implicit "default" account built
+   * from the top-level command/args/env/sessionDbPath — identical to the
+   * pre-multi-account behavior.
+   */
+  private accountLaunches(): Map<string, AccountLaunch> {
+    const out = new Map<string, AccountLaunch>();
+    const cap = this.cfg.maxConcurrentPerAccount ?? 4;
+    const named = this.cfg.accounts ?? {};
+    if (Object.keys(named).length === 0) {
+      out.set("default", {
+        command: this.cfg.command,
+        args: this.cfg.args,
+        env: this.cfg.env,
+        sessionDbPath: this.cfg.sessionDbPath,
+        maxConcurrent: cap,
+      });
+      return out;
+    }
+    for (const [name, a] of Object.entries(named)) {
+      // cfg.env is the shared base; account env overrides it. The global
+      // sessionDbPath describes the *default* data dir — named accounts
+      // resolve their own unless they set sessionDbPath explicitly.
+      const env =
+        this.cfg.env || a.env ? { ...this.cfg.env, ...a.env } : undefined;
+      out.set(name, {
+        command: a.command ?? this.cfg.command,
+        args: a.args ?? this.cfg.args,
+        env,
+        sessionDbPath: a.sessionDbPath,
+        maxConcurrent: a.maxConcurrent ?? cap,
+      });
+    }
+    return out;
+  }
+
+  private clientForAccount(account: string): AcpClient {
+    const rt = this.accounts.get(account);
+    if (!rt) {
+      throw new Error(`account "${account}" is not configured`);
+    }
+    return rt.client;
+  }
+
+  private clientFor(s: SubSession): AcpClient {
+    return this.clientForAccount(s.account);
+  }
+
+  /** Sessions on `account` with a turn in flight or being created. */
+  private activeCount(account: string): number {
+    let n = 0;
+    for (const name of this.registry.names()) {
+      const s = this.registry.get(name);
+      if (
+        s &&
+        s.account === account &&
+        (s.status === "starting" || s.status === "running")
+      ) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  /**
+   * Pick the account for a new session: fewest active sessions wins,
+   * ties rotate round-robin; accounts at their concurrency cap are
+   * ineligible. Throws when every account is saturated.
+   */
+  private pickAccount(): string {
+    const names = [...this.accounts.keys()];
+    const eligible = names
+      .map((n, i) => ({ n, i, active: this.activeCount(n) }))
+      .filter((e) => e.active < this.accounts.get(e.n)!.launch.maxConcurrent);
+    if (eligible.length === 0) {
+      const detail = names
+        .map(
+          (n) =>
+            `${n}=${this.activeCount(n)}/${this.accounts.get(n)!.launch.maxConcurrent}`,
+        )
+        .join(", ");
+      throw new Error(`all accounts at concurrency limit (${detail})`);
+    }
+    const dist = (i: number) => (i - this.rrOffset + names.length) % names.length;
+    eligible.sort((a, b) => a.active - b.active || dist(a.i) - dist(b.i));
+    const picked = eligible[0];
+    this.rrOffset = (picked.i + 1) % names.length;
+    return picked.n;
+  }
+
+  private handleSessionUpdate(sessionId: string, update: Json): void {
+    const s = this.bySessionId(sessionId);
+    if (!s) return;
+    const kind =
+      typeof update.sessionUpdate === "string" ? update.sessionUpdate : "update";
+    if (kind === "current_mode_update" && update.currentModeId !== undefined) {
+      s.currentMode = String(update.currentModeId);
+    }
+    if (kind === "config_option_update") {
+      this.applyConfigOptions(s, update);
+    }
+    this.registry.append(s.name, kind, update);
+  }
+
+  /**
+   * Offer a session id for hiding on its account's session DB; rows
+   * persist lazily (first prompt), so unconfirmed ids stay pending and
+   * every flushHidden() call retries.
+   */
+  private trackHidden(sessionId: string, account: string): void {
+    if (this.hiddenDone.has(sessionId) || !this.cfg.hideFromSessionList) {
+      return;
+    }
+    let set = this.hiddenPending.get(account);
+    if (!set) this.hiddenPending.set(account, (set = new Set()));
+    set.add(sessionId);
     this.flushHidden();
   }
 
+  private sessionDbFor(account: string): SessionDb | undefined {
+    if (!this.cfg.hideFromSessionList) return undefined;
+    const rt = this.accounts.get(account);
+    if (!rt) return undefined;
+    if (!rt.sessionDb) {
+      // effective env mirrors what the child sees (AcpClient merges
+      // process.env underneath) so a redirected APPDATA/XDG_DATA_HOME
+      // resolves this account's own sessions.db
+      const env = rt.launch.env
+        ? { ...process.env, ...rt.launch.env }
+        : process.env;
+      rt.sessionDb = new SessionDb(
+        rt.launch.sessionDbPath ?? SessionDb.defaultPath(env),
+        this.cfg.onLog,
+      );
+    }
+    return rt.sessionDb;
+  }
+
   private flushHidden(): void {
-    if (!this.sessionDb || this.hiddenPending.size === 0) return;
-    for (const id of this.sessionDb.markHidden([...this.hiddenPending])) {
-      this.hiddenPending.delete(id);
-      this.hiddenDone.add(id);
+    for (const [account, ids] of this.hiddenPending) {
+      const db = this.sessionDbFor(account);
+      if (!db || ids.size === 0) continue;
+      for (const id of db.markHidden([...ids])) {
+        ids.delete(id);
+        this.hiddenDone.add(id);
+      }
+      if (ids.size === 0) this.hiddenPending.delete(account);
     }
   }
 
@@ -221,10 +385,13 @@ export class Controller {
     return this.hub.drainInbox();
   }
 
-  /** Release the mailbox watcher and the agent process. */
+  /** Release the mailbox watcher and every account's agent process. */
   close(): void {
     this.hub.close();
-    this.acp.kill();
+    for (const rt of this.accounts.values()) {
+      rt.client.kill();
+      rt.sessionDb?.close();
+    }
   }
 
   private bySessionId(sessionId: string) {
@@ -248,7 +415,7 @@ export class Controller {
     return s;
   }
 
-  private handlePermission(req: PermissionRequest): void {
+  private handlePermission(client: AcpClient, req: PermissionRequest): void {
     const s = this.bySessionId(req.sessionId);
     const pick = (kinds: string[]) =>
       req.options.find((o) => kinds.includes(o.kind))?.optionId;
@@ -256,13 +423,13 @@ export class Controller {
     if (this.cfg.permission === "operator") {
       if (!s) {
         // Can't surface it to the operator — deny rather than auto-allow.
-        this.acp.cancelPermission(req.requestId);
+        client.cancelPermission(req.requestId);
         return;
       }
       if (s.pendingPermission) {
         // A session can only have one meaningful pending request; the older
         // one is stale — cancel it so the agent is never left hanging.
-        this.acp.cancelPermission(s.pendingPermission.requestId);
+        client.cancelPermission(s.pendingPermission.requestId);
         this.registry.append(s.name, "permission_superseded", {
           requestId: s.pendingPermission.requestId,
         });
@@ -296,9 +463,9 @@ export class Controller {
           toolCall: req.toolCall,
           optionId,
         });
-      this.acp.answerPermission(req.requestId, optionId);
+      client.answerPermission(req.requestId, optionId);
     } else {
-      this.acp.cancelPermission(req.requestId);
+      client.cancelPermission(req.requestId);
     }
   }
 
@@ -313,7 +480,7 @@ export class Controller {
     s.activeTurn = turn;
     this.registry.mark(s.name, "running");
     this.registry.append(s.name, "turn_start", { text, turn });
-    this.acp.prompt(s.sessionId, text).then(
+    this.clientFor(s).prompt(s.sessionId, text).then(
       (result) =>
         this.endTurn(s, turn, String(result.stopReason ?? "end_turn"), {
           result,
@@ -407,10 +574,12 @@ export class Controller {
 
   /** Keep the last-seen agent-level caps for the `models` tool. */
   private mergeAgentCaps(s: SubSession): void {
-    if (s.availableModes) this.agentModes = s.availableModes;
-    if (s.availableModels) this.agentModels = s.availableModels;
-    if (s.currentMode) this.agentMode = s.currentMode;
-    if (s.currentModel) this.agentModel = s.currentModel;
+    const rt = this.accounts.get(s.account);
+    if (!rt) return;
+    if (s.availableModes) rt.modes = s.availableModes;
+    if (s.availableModels) rt.models = s.availableModels;
+    if (s.currentMode) rt.mode = s.currentMode;
+    if (s.currentModel) rt.model = s.currentModel;
   }
 
   private applyConfigOptions(s: SubSession, carrier: Json): void {
@@ -506,7 +675,7 @@ export class Controller {
       }
       try {
         if (what === "mode") {
-          const res = await this.acp.setMode(s.sessionId, want);
+          const res = await this.clientFor(s).setMode(s.sessionId, want);
           const confirmed = this.confirmedConfigValue(res, "mode");
           if (confirmed !== undefined && confirmed !== want) {
             throw new Error(
@@ -519,7 +688,7 @@ export class Controller {
           // (session/set_model is not implemented) and echoes the new
           // currentValue in configOptions. No echo = no confirmation =
           // error; never claim a model the agent didn't confirm.
-          const res = await this.acp.setConfigOption(
+          const res = await this.clientFor(s).setConfigOption(
             s.sessionId,
             "model",
             want,
@@ -533,7 +702,8 @@ export class Controller {
             );
           }
           s.currentModel = confirmed;
-          this.agentModel = confirmed;
+          const rt = this.accounts.get(s.account);
+          if (rt) rt.model = confirmed;
         }
       } catch (e) {
         if (fatal) throw e;
@@ -559,9 +729,12 @@ export class Controller {
     const workdir = cwd !== undefined ? vCwd(cwd) : this.cfg.cwd;
     if (mode !== undefined) vId(mode, "mode");
     if (model !== undefined) vId(model, "model");
+    // Account is chosen before the claim so the concurrency cap counts
+    // this spawn; fewest-active wins, ties rotate round-robin.
+    const account = this.pickAccount();
     // Synchronous claim before any await: concurrent spawns of the same
     // name can never both reach session/new.
-    const s = this.registry.claim(name); // live dupe -> "already exists"
+    const s = this.registry.claim(name, account); // live dupe -> "already exists"
     if (this.registry.persisted()[name]) {
       this.registry.release(name);
       throw new Error(
@@ -569,9 +742,10 @@ export class Controller {
       );
     }
     s.cwd = workdir;
+    const client = this.clientFor(s);
     try {
-      await this.acp.ensureStarted();
-      const res = await this.acp.newSession(
+      await client.ensureStarted();
+      const res = await client.newSession(
         workdir,
         this.childMcpSpec(name),
       );
@@ -594,7 +768,7 @@ export class Controller {
         /*requireModel*/ true,
       );
       this.registry.activate(name, sessionId, workdir);
-      this.trackHidden(sessionId);
+      this.trackHidden(sessionId, s.account);
       const hint =
         this.cfg.reportTool !== false && this.cfg.reportHint !== false
           ? REPORT_HINT
@@ -603,6 +777,7 @@ export class Controller {
       return {
         name,
         sessionId,
+        account: s.account,
         status: s.status,
         turn: s.turnSeq,
         mode: s.currentMode,
@@ -694,6 +869,7 @@ export class Controller {
     const cur = this.registry.get(name) ?? s;
     const base: Json = {
       name,
+      account: cur.account,
       status: cur.status,
       lastStopReason: cur.lastStopReason,
       pendingPermission: cur.pendingPermission,
@@ -808,7 +984,7 @@ export class Controller {
     const droppedQueue = s.queue.length;
     s.queue = [];
     this.cancelPending(s);
-    this.acp.cancel(s.sessionId);
+    this.clientFor(s).cancel(s.sessionId);
     this.registry.append(name, "interrupt", { droppedQueue });
     return {
       name,
@@ -833,14 +1009,14 @@ export class Controller {
       }
       if (
         (s.status === "idle" || s.status === "stopped") &&
-        this.acp.isAlive()
+        this.clientFor(s).isAlive()
       ) {
         // Session is still loaded in the live agent — a local state flip.
         // If a cancelled prompt is still settling (activeTurn pending) the
         // session is still busy: report running so poll/send reflect that
         // work remains until the reply lands and the queue drains.
         const busy = s.activeTurn !== 0;
-        this.trackHidden(s.sessionId);
+        this.trackHidden(s.sessionId, s.account);
         this.registry.mark(name, busy ? "running" : "idle");
         this.registry.append(name, "resumed", {
           sessionId: s.sessionId,
@@ -858,15 +1034,16 @@ export class Controller {
       // load response and re-assert it if the agent forgot.
       const ownMode = s.currentMode;
       const ownModel = s.currentModel;
-      await this.acp.ensureStarted();
-      const res = await this.acp.loadSession(
+      const client = this.clientFor(s);
+      await client.ensureStarted();
+      const res = await client.loadSession(
         s.sessionId,
         s.cwd,
         this.childMcpSpec(name),
       );
       this.recordCaps(s, res);
       await this.applyCaps(s, ownMode, ownModel, false, false);
-      this.trackHidden(s.sessionId);
+      this.trackHidden(s.sessionId, s.account);
       this.registry.mark(name, "idle");
       this.registry.append(name, "resumed", { sessionId: s.sessionId });
       return { name, sessionId: s.sessionId, status: "idle" };
@@ -874,16 +1051,25 @@ export class Controller {
     const rec = this.registry.persisted()[name];
     if (!rec) throw new Error(`no session known for "${name}"`);
     vCwd(rec.cwd);
-    const claim = this.registry.claim(name);
+    // The sessionId lives in the account's own devin data dir — resuming
+    // it through a different account's agent cannot find it.
+    const account = rec.account ?? this.defaultAccount;
+    if (!this.accounts.has(account)) {
+      throw new Error(
+        `subagent "${name}" is bound to account "${account}", which is not configured`,
+      );
+    }
+    const claim = this.registry.claim(name, account);
     try {
-      await this.acp.ensureStarted();
-      const res = await this.acp.loadSession(
+      const client = this.clientFor(claim);
+      await client.ensureStarted();
+      const res = await client.loadSession(
         rec.sessionId,
         rec.cwd,
         this.childMcpSpec(name),
       );
       const s2 = this.registry.activate(name, rec.sessionId, rec.cwd);
-      this.trackHidden(s2.sessionId);
+      this.trackHidden(s2.sessionId, account);
       this.recordCaps(s2, res);
       // re-assert the session's persisted selection, not bridge defaults
       await this.applyCaps(s2, rec.mode, rec.model, false, false);
@@ -899,7 +1085,7 @@ export class Controller {
   /** Cancel a stale pending permission request, if any. */
   private cancelPending(s: SubSession): void {
     if (!s.pendingPermission) return;
-    this.acp.cancelPermission(s.pendingPermission.requestId);
+    this.clientFor(s).cancelPermission(s.pendingPermission.requestId);
     this.registry.clearPermission(s.name);
   }
 
@@ -911,7 +1097,7 @@ export class Controller {
     const droppedQueue = s.queue.length;
     s.queue = [];
     this.cancelPending(s);
-    if (s.status === "running") this.acp.cancel(s.sessionId);
+    if (s.status === "running") this.clientFor(s).cancel(s.sessionId);
     this.registry.append(name, "stopped", { droppedQueue });
     this.registry.mark(name, "stopped");
     this.registry.persist();
@@ -922,7 +1108,8 @@ export class Controller {
     const s = this.require(name);
     const p = s.pendingPermission;
     if (!p) throw new Error(`no pending permission request on "${name}"`);
-    if (!this.acp.pendingPermission(p.requestId)) {
+    const client = this.clientFor(s);
+    if (!client.pendingPermission(p.requestId)) {
       this.registry.clearPermission(name);
       throw new Error(
         `permission request on "${name}" is stale (agent restarted or turn ended)`,
@@ -937,7 +1124,7 @@ export class Controller {
           }`,
         );
       }
-      this.acp.answerPermission(p.requestId, optionId);
+      client.answerPermission(p.requestId, optionId);
       const kind = opt.kind ?? "";
       const ev = kind.startsWith("allow")
         ? "permission_granted"
@@ -950,7 +1137,7 @@ export class Controller {
         kind,
       });
     } else {
-      this.acp.cancelPermission(p.requestId);
+      client.cancelPermission(p.requestId);
       this.registry.append(name, "permission_denied", {
         requestId: p.requestId,
       });
@@ -978,10 +1165,11 @@ export class Controller {
     }
     s.configuring = true;
     try {
-      const res = await this.acp.setMode(s.sessionId, modeId);
+      const res = await this.clientFor(s).setMode(s.sessionId, modeId);
       const confirmed = this.confirmedConfigValue(res, "mode");
       s.currentMode = confirmed ?? modeId;
-      this.agentMode = s.currentMode;
+      const rt = this.accounts.get(s.account);
+      if (rt) rt.mode = s.currentMode;
       this.registry.persist(); // keep the session's selection across restarts
     } finally {
       s.configuring = false;
@@ -1020,7 +1208,7 @@ export class Controller {
     // and start only after the new model is confirmed (or the call fails).
     s.configuring = true;
     try {
-      const res = await this.acp.setConfigOption(s.sessionId, "model", modelId);
+      const res = await this.clientFor(s).setConfigOption(s.sessionId, "model", modelId);
       const confirmed = this.confirmedConfigValue(res, "model");
       if (confirmed !== modelId) {
         throw new Error(
@@ -1030,7 +1218,8 @@ export class Controller {
         );
       }
       s.currentModel = confirmed;
-      this.agentModel = confirmed;
+      const rt = this.accounts.get(s.account);
+      if (rt) rt.model = confirmed;
       this.registry.append(name, "model", { model: confirmed });
       this.registry.persist(); // keep the session's selection across restarts
     } finally {
@@ -1057,14 +1246,32 @@ export class Controller {
         availableModes: s.availableModes ?? null,
       };
     }
+    // Top-level fields mirror the default account; `accounts` carries
+    // every account's last-advertised caps (they can differ per account).
+    const def = this.accounts.get(this.defaultAccount);
+    const accounts: Record<string, Json> = {};
+    let discovered = false;
+    for (const [name, rt] of this.accounts) {
+      const d =
+        rt.models !== undefined || rt.modes !== undefined;
+      discovered ||= d;
+      accounts[name] = {
+        currentModel: rt.model ?? null,
+        currentMode: rt.mode ?? null,
+        availableModels: rt.models ?? null,
+        availableModes: rt.modes ?? null,
+        discovered: d,
+      };
+    }
     return {
       defaultModel: this.cfg.model ?? null,
       defaultMode: this.cfg.mode ?? null,
-      currentModel: this.agentModel ?? null,
-      currentMode: this.agentMode ?? null,
-      availableModels: this.agentModels ?? null,
-      availableModes: this.agentModes ?? null,
-      discovered: this.agentModels !== undefined || this.agentModes !== undefined,
+      currentModel: def?.model ?? null,
+      currentMode: def?.mode ?? null,
+      availableModels: def?.models ?? null,
+      availableModes: def?.modes ?? null,
+      discovered,
+      accounts,
     };
   }
 
@@ -1074,6 +1281,7 @@ export class Controller {
       const s = this.registry.get(n)!;
       return {
         name: n,
+        account: s.account,
         sessionId: s.sessionId,
         cwd: s.cwd,
         status: s.status,
@@ -1082,7 +1290,7 @@ export class Controller {
         model: s.currentModel,
         turn: s.turnSeq,
         queued: s.queue.length,
-        ...(this.sessionDb
+        ...(this.cfg.hideFromSessionList
           ? { hidden: this.hiddenDone.has(s.sessionId) }
           : {}),
       };
@@ -1090,19 +1298,28 @@ export class Controller {
     const persisted = Object.entries(this.registry.persisted())
       .filter(([n]) => !this.registry.get(n))
       .map(([n, v]) => ({ name: n, ...v, status: "persisted" }));
-    let remote: unknown = null;
+    // Each account is an independent agent process with its own session
+    // list — query every live one.
+    const accounts: Json[] = [];
+    let agentAlive = false;
     let remoteErr: string | undefined;
-    if (this.acp.isAlive()) {
-      try {
-        remote = await this.acp.listSessions();
-      } catch (e) {
-        remoteErr = e instanceof Error ? e.message : String(e);
+    for (const [account, rt] of this.accounts) {
+      const info: Json = { account, alive: rt.client.isAlive() };
+      agentAlive ||= info.alive as boolean;
+      if (info.alive) {
+        try {
+          info.sessions = await rt.client.listSessions();
+        } catch (e) {
+          info.error = e instanceof Error ? e.message : String(e);
+          remoteErr ??= info.error as string;
+        }
       }
+      accounts.push(info);
     }
     return {
-      agentAlive: this.acp.isAlive(),
+      agentAlive,
       subagents: [...live, ...persisted],
-      agentSessions: remote,
+      accounts,
       ...(remoteErr ? { agentSessionsError: remoteErr } : {}),
     };
   }
