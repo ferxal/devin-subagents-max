@@ -42,6 +42,7 @@ function makeCtl(t, opts = {}) {
     model: opts.model,
     modeStrict: opts.modeStrict,
     rpcTimeoutMs: opts.rpcTimeoutMs ?? 2000,
+    turnIdleTimeoutMs: opts.turnIdleTimeoutMs,
     bufferCap: opts.bufferCap,
     hideFromSessionList: opts.hideFromSessionList ?? false,
     sessionDbPath: opts.sessionDbPath,
@@ -552,6 +553,33 @@ test("stop->resume->send while cancel is settling reports running, then runs", a
   assert.match(d.text, /fake reply: after/);
 });
 
+test("stalled turn is cancelled by the idle sweeper and settles idle", async (t) => {
+  const { ctl } = makeCtl(t, { turnIdleTimeoutMs: 120 });
+  await ctl.spawn("st", "[[hang]]");
+  await untilStatus(ctl, "st", "running");
+  const d = await untilDone(ctl, "st", 5000);
+  assert.equal(d.status, "idle");
+  assert.ok(d.events.some((e) => e.type === "turn_stalled"));
+  assert.ok(
+    d.events.some((e) => e.type === "turn_end" && e.stopReason === "cancelled"),
+  );
+});
+
+test("stalled turn that ignores cancel is force-closed after a second timeout", async (t) => {
+  const { ctl } = makeCtl(t, {
+    turnIdleTimeoutMs: 120,
+    env: { FAKE_ACP_CANCEL_DELAY: "2000" },
+  });
+  await ctl.spawn("sf", "[[hang]]");
+  await untilStatus(ctl, "sf", "running");
+  const d = await untilDone(ctl, "sf", 5000);
+  assert.equal(d.status, "idle"); // force-closed ~240ms in, long before the 2s cancel lands
+  assert.ok(d.events.some((e) => e.type === "turn_stalled_force"));
+  assert.ok(
+    d.events.some((e) => e.type === "turn_end" && e.stopReason === "stalled"),
+  );
+});
+
 test("selecting a deny-kind option records permission_denied", async (t) => {
   const { ctl } = makeCtl(t, { policy: "operator" });
   await ctl.spawn("dn", "[[perm]]");
@@ -598,6 +626,7 @@ test("config: defaults when no file; cwd default file picked up", async (t) => {
     mode: "smart",
     model: "swe-2-max",
     rpcTimeoutMs: 30000,
+    turnIdleTimeoutMs: 600000,
     bufferCap: 500,
     hideFromSessionList: true,
     reportTool: true,

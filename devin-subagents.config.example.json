@@ -6,6 +6,7 @@
   "mode": "smart",
   "model": "swe-2-max",
   "rpcTimeoutMs": 30000,
+  "turnIdleTimeoutMs": 600000,
   "bufferCap": 500,
   "hideFromSessionList": true,
   "reportTool": true,

@@ -43,6 +43,10 @@ export interface SubSession {
   currentModel?: string;
   /** a set_mode/set_model RPC is in flight — prompts must not start */
   configuring: boolean;
+  /** epoch ms of last turn activity (prompt dispatch / update / permission) */
+  lastTurnActivity: number;
+  /** epoch ms a stall-cancel was sent for the active turn; 0 = none */
+  stallCancelAt: number;
   pendingPermission?: {
     requestId: number | string;
     toolCall: Json;
@@ -147,6 +151,8 @@ export class Registry {
       activeTurn: 0,
       queue: [],
       configuring: false,
+      lastTurnActivity: 0,
+      stallCancelAt: 0,
       reportLog: [],
       reportDeliveredSeq: 0,
       waiters: new Set(),

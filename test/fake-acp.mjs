@@ -464,6 +464,10 @@ rl.on("line", (line) => {
       );
       return;
     }
+    case "authenticate":
+      // real devin accepts {methodId, _meta:{api_key}}; the fake just ACKs
+      respond(msg.id, {});
+      return;
     case "session/new": {
       logParams("session/new", msg.params);
       setTimeout(() => {

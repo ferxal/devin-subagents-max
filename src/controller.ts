@@ -3,6 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AcpClient, type Json, type PermissionRequest } from "./acp.js";
 import type { AccountSpec } from "./config.js";
+import {
+  apiKeyFromEnv,
+  readApiKeyFromCredentials,
+} from "./credentials.js";
 import { projectEvents } from "./project.js";
 import { buildSnapshot } from "./observe.js";
 import { Registry, type SubSession } from "./registry.js";
@@ -27,6 +31,8 @@ export interface ControllerConfig {
   mode?: string;
   /** default model confirmed at session/new (e.g. "swe-2-max") */
   model?: string;
+  /** API key for the implicit default account's ACP authenticate */
+  apiKey?: string;
   /**
    * When `mode` comes from a config file it is deliberate: an
    * unadvertised value then rejects the spawn (per-call params are always
@@ -37,6 +43,12 @@ export interface ControllerConfig {
   modeStrict?: boolean;
   /** timeout for non-prompt agent RPCs (session/prompt is unbounded) */
   rpcTimeoutMs?: number;
+  /**
+   * turn idle timeout: a turn with no session/update or permission
+   * activity this long is cancelled, then force-closed if it still does
+   * not settle (default 600000; 0 disables)
+   */
+  turnIdleTimeoutMs?: number;
   /** per-session event ring buffer size */
   bufferCap?: number;
   /**
@@ -120,8 +132,13 @@ interface AccountLaunch {
   command: string;
   args: string[];
   env?: NodeJS.ProcessEnv;
+  /** ACP authenticate api_key; undefined = agent handles auth itself */
+  apiKey?: string;
   sessionDbPath?: string;
   maxConcurrent: number;
+  /** per-account default mode/model for new sessions (override globals) */
+  mode?: string;
+  model?: string;
 }
 
 interface AccountRuntime {
@@ -143,6 +160,8 @@ export class Controller {
   private defaultAccount: string;
   /** round-robin cursor for tie-breaking account picks */
   private rrOffset = 0;
+  /** sweeper that detects turns gone silent (hung agent streams) */
+  private stallTimer?: NodeJS.Timeout;
   readonly registry: Registry;
   /** account -> session ids offered to sessionDb but not yet confirmed hidden */
   private hiddenPending = new Map<string, Set<string>>();
@@ -173,6 +192,7 @@ export class Controller {
         args: launch.args,
         cwd: cfg.cwd,
         env: launch.env,
+        apiKey: launch.apiKey,
         rpcTimeoutMs: cfg.rpcTimeoutMs,
       });
       client.onSessionUpdate = ({ sessionId, update }) =>
@@ -190,6 +210,13 @@ export class Controller {
       (cfg.accounts && Object.keys(cfg.accounts).length
         ? Object.keys(cfg.accounts)[0]
         : "default");
+    const stallTimeout = cfg.turnIdleTimeoutMs ?? 0;
+    if (stallTimeout > 0) {
+      // ~4 sweeps per timeout window, capped at 30s for the default 10min
+      const every = Math.min(30_000, Math.max(50, Math.floor(stallTimeout / 4)));
+      this.stallTimer = setInterval(() => this.checkTurnStalls(), every);
+      this.stallTimer.unref();
+    }
   }
 
   /**
@@ -220,6 +247,14 @@ export class Controller {
         command: this.cfg.command,
         args: this.cfg.args,
         env: this.cfg.env,
+        // precedence: explicit apiKey > env keys > credentials.toml under
+        // the effective data dir (the normal `devin auth login` profile)
+        apiKey:
+          this.cfg.apiKey ??
+          apiKeyFromEnv(this.cfg.env) ??
+          readApiKeyFromCredentials(
+            this.cfg.env ? { ...process.env, ...this.cfg.env } : process.env,
+          ),
         sessionDbPath: this.cfg.sessionDbPath,
         maxConcurrent: cap,
       });
@@ -235,8 +270,19 @@ export class Controller {
         command: a.command ?? this.cfg.command,
         args: a.args ?? this.cfg.args,
         env,
+        // explicit apiKey > env keys > credentials.toml under the
+        // effective data dir (env-redirected profiles resolve their own
+        // file; an unspec'd account shares the default login's)
+        apiKey:
+          a.apiKey ??
+          apiKeyFromEnv(env) ??
+          readApiKeyFromCredentials(
+            env ? { ...process.env, ...env } : process.env,
+          ),
         sessionDbPath: a.sessionDbPath,
         maxConcurrent: a.maxConcurrent ?? cap,
+        mode: a.mode,
+        model: a.model,
       });
     }
     return out;
@@ -299,6 +345,7 @@ export class Controller {
   private handleSessionUpdate(sessionId: string, update: Json): void {
     const s = this.bySessionId(sessionId);
     if (!s) return;
+    s.lastTurnActivity = Date.now();
     const kind =
       typeof update.sessionUpdate === "string" ? update.sessionUpdate : "update";
     if (kind === "current_mode_update" && update.currentModeId !== undefined) {
@@ -387,6 +434,7 @@ export class Controller {
 
   /** Release the mailbox watcher and every account's agent process. */
   close(): void {
+    if (this.stallTimer) clearInterval(this.stallTimer);
     this.hub.close();
     for (const rt of this.accounts.values()) {
       rt.client.kill();
@@ -417,6 +465,7 @@ export class Controller {
 
   private handlePermission(client: AcpClient, req: PermissionRequest): void {
     const s = this.bySessionId(req.sessionId);
+    if (s) s.lastTurnActivity = Date.now();
     const pick = (kinds: string[]) =>
       req.options.find((o) => kinds.includes(o.kind))?.optionId;
 
@@ -478,6 +527,8 @@ export class Controller {
   private runTurn(s: SubSession, text: string): void {
     const turn = ++s.turnSeq;
     s.activeTurn = turn;
+    s.lastTurnActivity = Date.now();
+    s.stallCancelAt = 0;
     this.registry.mark(s.name, "running");
     this.registry.append(s.name, "turn_start", { text, turn });
     this.clientFor(s).prompt(s.sessionId, text).then(
@@ -499,6 +550,7 @@ export class Controller {
     this.registry.append(s.name, "turn_end", { turn, stopReason, ...extra });
     if (s.activeTurn !== turn) return; // superseded; another path owns status
     s.activeTurn = 0;
+    s.stallCancelAt = 0;
     if (s.status === "stopped" || s.status === "dead") {
       s.queue = []; // a late settle never runs queued prompts
       return;
@@ -534,6 +586,53 @@ export class Controller {
       (s.status === "running" || s.status === "idle")
     ) {
       this.runTurn(s, s.queue.shift()!);
+    }
+  }
+
+  /**
+   * Stall sweeper: a turn that has produced no session/update or
+   * permission activity for `turnIdleTimeoutMs` is almost certainly hung
+   * (e.g. the agent's model stream died silently — session/prompt has no
+   * RPC timeout by design). First sweep sends session/cancel; if the turn
+   * still hasn't settled one timeout later it is force-closed locally so
+   * the session and its account concurrency slot are released. A late
+   * prompt resolution is discarded by the turn-id guard in endTurn.
+   */
+  private checkTurnStalls(): void {
+    const timeout = this.cfg.turnIdleTimeoutMs ?? 0;
+    if (timeout <= 0) return;
+    const now = Date.now();
+    for (const name of this.registry.names()) {
+      const s = this.registry.get(name);
+      if (!s || s.activeTurn === 0 || !s.sessionId) continue;
+      const idleMs = now - (s.lastTurnActivity || now);
+      if (idleMs < timeout) continue;
+      if (s.stallCancelAt === 0) {
+        s.stallCancelAt = now;
+        this.registry.append(name, "turn_stalled", {
+          turn: s.activeTurn,
+          idleMs,
+        });
+        this.cfg.onLog?.(
+          `subagent "${name}": turn ${s.activeTurn} silent for ${Math.round(idleMs / 1000)}s — sending session/cancel`,
+        );
+        try {
+          this.clientFor(s).cancel(s.sessionId);
+        } catch (e) {
+          this.cfg.onLog?.(
+            `subagent "${name}": stall cancel failed: ${e instanceof Error ? e.message : e}`,
+          );
+        }
+        continue;
+      }
+      if (now - s.stallCancelAt >= timeout) {
+        const turn = s.activeTurn;
+        this.registry.append(name, "turn_stalled_force", { turn, idleMs });
+        this.cfg.onLog?.(
+          `subagent "${name}": turn ${turn} ignored cancel for ${Math.round(idleMs / 1000)}s — force-closing`,
+        );
+        this.endTurn(s, turn, "stalled", { forced: true });
+      }
     }
   }
 
@@ -742,7 +841,8 @@ export class Controller {
       );
     }
     s.cwd = workdir;
-    const client = this.clientFor(s);
+    const rt = this.accounts.get(account)!;
+    const client = rt.client;
     try {
       await client.ensureStarted();
       const res = await client.newSession(
@@ -762,9 +862,11 @@ export class Controller {
       // model fails the spawn rather than running an ambient one.
       await this.applyCaps(
         s,
-        mode ?? this.cfg.mode,
-        model ?? this.cfg.model,
-        mode !== undefined || this.cfg.modeStrict === true,
+        mode ?? rt.launch.mode ?? this.cfg.mode,
+        model ?? rt.launch.model ?? this.cfg.model,
+        mode !== undefined ||
+          rt.launch.mode !== undefined ||
+          this.cfg.modeStrict === true,
         /*requireModel*/ true,
       );
       this.registry.activate(name, sessionId, workdir);

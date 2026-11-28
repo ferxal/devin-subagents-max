@@ -119,6 +119,7 @@ wait("coder-auth", 240000)                # 阻塞直到需要关注
 | `mode` | `"smart"` | 新建会话时的默认权限模式。 |
 | `model` | `"swe-2-max"` | 新建会话时的默认确认模型。 |
 | `rpcTimeoutMs` | `30000` | 非 prompt 类的 ACP RPC 超时时间（毫秒）。 |
+| `turnIdleTimeoutMs` | `600000` | turn 静默超过该时长会被取消，若仍不结束则强制关闭（`0` 关闭）。防止 agent 流挂死。 |
 | `bufferCap` | `500` | 每个会话事件环形缓冲区的容量上限。 |
 | `hideFromSessionList` | `true` | 在 Devin 会话数据库中标记 `hidden=1`，不出现在会话列表中。 |
 | `reportTool` | `true` | 为子代理注入 `report(message)` 进度汇报工具。 |

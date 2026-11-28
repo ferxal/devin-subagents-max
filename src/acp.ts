@@ -34,6 +34,13 @@ export interface AcpClientOptions {
   cwd: string;
   env?: NodeJS.ProcessEnv;
   /**
+   * API key for the ACP `authenticate` handshake. Newer `devin acp`
+   * builds ignore local CLI credentials in ACP mode — the host must
+   * authenticate explicitly. Sent once per process start as
+   * `{methodId, _meta:{api_key}}`.
+   */
+  apiKey?: string;
+  /**
    * Max wait for a non-prompt RPC response (initialize, session/new,
    * session/load, session/list, session/set_mode, ...). session/prompt is
    * deliberately unbounded: a turn may legitimately run for many minutes.
@@ -131,8 +138,9 @@ export class AcpClient {
     this.rl = createInterface({ input: child.stdout!, terminal: false });
     this.rl.on("line", (line) => this.handleLine(line));
 
+    let initRes: Json;
     try {
-      await this.call(
+      initRes = await this.call(
         "initialize",
         {
           protocolVersion: PROTOCOL_VERSION,
@@ -153,6 +161,19 @@ export class AcpClient {
         /* already gone */
       }
       throw e;
+    }
+
+    // ACP hosts must authenticate explicitly: newer devin builds ignore
+    // local CLI credentials (credentials.toml / WINDSURF_API_KEY env) in
+    // ACP mode. The api_key rides in _meta on the advertised auth method.
+    if (this.opts.apiKey) {
+      const methods = initRes.authMethods as { id?: string }[] | undefined;
+      const methodId = methods?.[0]?.id ?? "devin-browser";
+      await this.call(
+        "authenticate",
+        { methodId, _meta: { api_key: this.opts.apiKey } },
+        this.timeoutMs(),
+      );
     }
   }
 

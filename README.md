@@ -119,6 +119,7 @@ Optional. Place `devin-subagents.config.json` in the server's working directory 
 | `mode` | `"smart"` | Default permission mode for new sessions. |
 | `model` | `"swe-2-max"` | Default model confirmed for new sessions. |
 | `rpcTimeoutMs` | `30000` | Timeout in milliseconds for non-prompt ACP RPC calls. |
+| `turnIdleTimeoutMs` | `600000` | A turn silent this long is cancelled, then force-closed if it still won't settle (`0` disables). Guards against hung agent streams. |
 | `bufferCap` | `500` | Maximum capacity of each session's event ring buffer. |
 | `hideFromSessionList` | `true` | Mark sessions with `hidden=1` in Devin session database to hide from session lists. |
 | `reportTool` | `true` | Inject `report(message)` checkpoint tool into subagents. |

@@ -31,6 +31,12 @@ const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  */
 export interface AccountSpec {
   env?: Record<string, string>;
+  /**
+   * API key sent via the ACP `authenticate` handshake. Falls back to
+   * WINDSURF_API_KEY/DEVIN_API_KEY in `env`, then the account's own
+   * credentials.toml.
+   */
+  apiKey?: string;
   /** agent binary override (bare name via PATH; a path resolves vs config dir) */
   command?: string;
   args?: string[];
@@ -38,6 +44,10 @@ export interface AccountSpec {
   sessionDbPath?: string;
   /** max sessions with an in-flight turn on this account (default: global) */
   maxConcurrent?: number;
+  /** default permission mode for this account's new sessions */
+  mode?: string;
+  /** default model for this account's new sessions (must be advertised) */
+  model?: string;
 }
 
 export interface BridgeConfig {
@@ -55,6 +65,13 @@ export interface BridgeConfig {
   model: string;
   /** timeout for non-prompt agent RPCs (session/prompt is unbounded) */
   rpcTimeoutMs: number;
+  /**
+   * a turn with no session/update or permission activity for this long is
+   * treated as stalled: session/cancel is sent, and if the turn still does
+   * not settle within another timeout it is force-closed locally (default
+   * 600000 = 10min; 0 disables)
+   */
+  turnIdleTimeoutMs: number;
   /** per-session event ring buffer size */
   bufferCap: number;
   /**
@@ -90,6 +107,12 @@ export interface BridgeConfig {
   defaultAccount?: string;
   /** per-account cap on sessions with a turn in flight (default 4) */
   maxConcurrentPerAccount: number;
+  /**
+   * API key for the implicit default account's ACP `authenticate`
+   * handshake (newer devin acp ignores stored CLI credentials in ACP
+   * mode). Falls back to env keys, then credentials.toml.
+   */
+  apiKey?: string;
 }
 
 const ALLOWED_KEYS = new Set([
@@ -100,6 +123,7 @@ const ALLOWED_KEYS = new Set([
   "mode",
   "model",
   "rpcTimeoutMs",
+  "turnIdleTimeoutMs",
   "bufferCap",
   "hideFromSessionList",
   "sessionDbPath",
@@ -109,6 +133,7 @@ const ALLOWED_KEYS = new Set([
   "accounts",
   "defaultAccount",
   "maxConcurrentPerAccount",
+  "apiKey",
 ]);
 
 const DEFAULTS: Omit<BridgeConfig, "statePath" | "sessionDbPath"> = {
@@ -118,6 +143,7 @@ const DEFAULTS: Omit<BridgeConfig, "statePath" | "sessionDbPath"> = {
   mode: "smart",
   model: "swe-2-max",
   rpcTimeoutMs: 30_000,
+  turnIdleTimeoutMs: 600_000,
   bufferCap: 500,
   hideFromSessionList: true,
   reportTool: true,
@@ -145,9 +171,10 @@ Usage: node dist/index.js [--config PATH] [--help]
   --help          show this text
 
 Config keys (all optional): command, args, statePath, permission
-("auto"|"always"|"operator"), mode, model, rpcTimeoutMs, bufferCap,
+("auto"|"always"|"operator"), mode, model, rpcTimeoutMs, turnIdleTimeoutMs,
+bufferCap,
 hideFromSessionList, sessionDbPath, reportTool, autoNotify, reportHint,
-accounts, defaultAccount, maxConcurrentPerAccount.
+accounts, defaultAccount, maxConcurrentPerAccount, apiKey.
 Environment variables are NOT read as bridge settings.
 `;
 
@@ -280,6 +307,16 @@ export function loadBridgeConfig(
       specified.add(k);
     }
   }
+  if (o.turnIdleTimeoutMs !== undefined) {
+    if (
+      !Number.isInteger(o.turnIdleTimeoutMs) ||
+      (o.turnIdleTimeoutMs as number) < 0
+    ) {
+      fail(file, `turnIdleTimeoutMs must be an integer >= 0 (0 disables)`);
+    }
+    cfg.turnIdleTimeoutMs = o.turnIdleTimeoutMs as number;
+    specified.add("turnIdleTimeoutMs");
+  }
   if (o.hideFromSessionList !== undefined) {
     if (typeof o.hideFromSessionList !== "boolean") {
       fail(file, `hideFromSessionList must be a boolean`);
@@ -313,6 +350,13 @@ export function loadBridgeConfig(
     cfg.maxConcurrentPerAccount = o.maxConcurrentPerAccount as number;
     specified.add("maxConcurrentPerAccount");
   }
+  if (o.apiKey !== undefined) {
+    if (typeof o.apiKey !== "string" || !o.apiKey.trim()) {
+      fail(file, `apiKey must be a non-empty string`);
+    }
+    cfg.apiKey = o.apiKey;
+    specified.add("apiKey");
+  }
   if (o.accounts !== undefined) {
     cfg.accounts = parseAccounts(o.accounts, file, baseDir, rel);
     specified.add("accounts");
@@ -339,10 +383,13 @@ export function loadBridgeConfig(
 
 const ACCOUNT_KEYS = new Set([
   "env",
+  "apiKey",
   "command",
   "args",
   "sessionDbPath",
   "maxConcurrent",
+  "mode",
+  "model",
 ]);
 
 function parseAccounts(
@@ -391,6 +438,12 @@ function parseAccounts(
       }
       spec.env = env;
     }
+    if (a.apiKey !== undefined) {
+      if (typeof a.apiKey !== "string" || !a.apiKey.trim()) {
+        fail(file, `accounts.${name}.apiKey must be a non-empty string`);
+      }
+      spec.apiKey = a.apiKey;
+    }
     if (a.command !== undefined) {
       if (typeof a.command !== "string" || !a.command.trim()) {
         fail(file, `accounts.${name}.command must be a non-empty string`);
@@ -417,6 +470,14 @@ function parseAccounts(
         fail(file, `accounts.${name}.maxConcurrent must be an integer >= 1`);
       }
       spec.maxConcurrent = a.maxConcurrent as number;
+    }
+    for (const k of ["mode", "model"] as const) {
+      if (a[k] !== undefined) {
+        if (typeof a[k] !== "string" || !ID_RE.test(a[k] as string)) {
+          fail(file, `accounts.${name}.${k} must be 1-128 chars without whitespace`);
+        }
+        spec[k] = a[k] as string;
+      }
     }
     out[name] = spec;
   }
