@@ -35,25 +35,34 @@ MCP Host ──stdio/MCP──▶ devin-subagents ──stdio/ACP──▶ devin
 
 ## Installation
 
+This fork is installed from source — it is not published to npm.
+
 ### Standard Setup
 
-1. **Register MCP Server**:
-   Add to your MCP host configuration:
+1. **Clone and build**:
+   ```bash
+   git clone https://github.com/ferxal/devin-subagents-max.git
+   cd devin-subagents-max
+   npm install && npm run build
+   ```
+
+2. **Register MCP Server**:
+   Add to your MCP host configuration (adjust the path to your clone):
    ```json
    {
      "mcpServers": {
        "devin": {
-         "command": "npx",
-         "args": ["-y", "devin-subagents"]
+         "command": "node",
+         "args": ["/absolute/path/to/devin-subagents-max/dist/index.js"]
        }
      }
    }
    ```
-   > **Note**: The server's `cwd` determines the resolution path for `.devin-subagents.json` (state persistence) and optional `devin-subagents.config.json`. If your host cannot pin `cwd`, pass `--config /path/to/config.json` in `args` and specify an absolute `statePath` in your config.
+   > **Note**: Config resolution order is `--config PATH` → `$DEVIN_SUBAGENTS_CONFIG` → `./devin-subagents.config.json` → `~/.config/devin-subagents.config.json` → built-in defaults. Place `devin-subagents.config.json` next to the clone (see `devin-subagents.config.example.json`) or pass `--config` with an absolute path; set `statePath` to an absolute path if the host cannot pin `cwd`.
 
-2. **Install Skill**:
+3. **Install Skill**:
    ```bash
-   npx skills add Duro02/devin-subagents -g -a <harness>
+   npx skills add ferxal/devin-subagents-max -g -a <harness>
    ```
    Or manually copy or symlink `skills/devin-subagents/` to your host's skills directory.
 
@@ -62,11 +71,12 @@ MCP Host ──stdio/MCP──▶ devin-subagents ──stdio/ACP──▶ devin
 Paste this prompt directly to your host agent:
 
 ```text
-Install devin-subagents into this harness—both the stdio MCP server and the skill. Source: https://github.com/Duro02/devin-subagents (use an existing local clone if available).
+Install devin-subagents-max into this harness—both the stdio MCP server and the skill. Source: https://github.com/ferxal/devin-subagents-max (use an existing local clone if available).
 
-1. Register a stdio MCP server named `devin` following this harness's conventions: `npx -y devin-subagents`.
-2. Install the skill: `npx skills add Duro02/devin-subagents -g -a <this_harness>`; if that fails, copy or symlink `skills/devin-subagents/` into its user-level skill directory.
-3. Verify the MCP server is registered and the skill is visible, then prompt me to restart or reload the harness.
+1. If no local clone exists, clone it and run `npm install && npm run build`.
+2. Register a stdio MCP server named `devin` following this harness's conventions: `node <clone>/dist/index.js`.
+3. Install the skill: `npx skills add ferxal/devin-subagents-max -g -a <this_harness>`; if that fails, copy or symlink `skills/devin-subagents/` into its user-level skill directory.
+4. Verify the MCP server is registered and the skill is visible, then prompt me to restart or reload the harness.
 ```
 
 ---

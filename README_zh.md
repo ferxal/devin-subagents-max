@@ -35,25 +35,34 @@ MCP 宿主 ──stdio/MCP──▶ devin-subagents ──stdio/ACP──▶ dev
 
 ## 安装
 
+本 fork 从源码安装——未发布到 npm。
+
 ### 手动安装
 
-1. **注册 MCP Server**：
-   在宿主配置中添加（各宿主语法不同、语义等价）：
+1. **克隆并构建**：
+   ```bash
+   git clone https://github.com/ferxal/devin-subagents-max.git
+   cd devin-subagents-max
+   npm install && npm run build
+   ```
+
+2. **注册 MCP Server**：
+   在宿主配置中添加（各宿主语法不同、语义等价；把路径换成你的克隆位置）：
    ```json
    {
      "mcpServers": {
        "devin": {
-         "command": "npx",
-         "args": ["-y", "devin-subagents"]
+         "command": "node",
+         "args": ["/absolute/path/to/devin-subagents-max/dist/index.js"]
        }
      }
    }
    ```
-   > **注意**：server 的 `cwd` 决定 `.devin-subagents.json`（会话状态映射）与可选配置文件 `devin-subagents.config.json` 的解析路径。若宿主无法固定 `cwd`，请在 `args` 末尾追加 `--config /path/to/config.json`，并在配置中将 `statePath` 设为绝对路径。
+   > **注意**：配置解析顺序为 `--config PATH` → `$DEVIN_SUBAGENTS_CONFIG` → `./devin-subagents.config.json` → `~/.config/devin-subagents.config.json` → 内置默认值。把 `devin-subagents.config.json` 放在克隆目录旁（参考 `devin-subagents.config.example.json`），或用 `--config` 传绝对路径；若宿主无法固定 `cwd`，请将 `statePath` 设为绝对路径。
 
-2. **安装 Skill**：
+3. **安装 Skill**：
    ```bash
-   npx skills add Duro02/devin-subagents -g -a <harness>
+   npx skills add ferxal/devin-subagents-max -g -a <harness>
    ```
    或手动将 `skills/devin-subagents/` 目录复制或软链接到宿主的 skills 目录。
 
@@ -62,11 +71,12 @@ MCP 宿主 ──stdio/MCP──▶ devin-subagents ──stdio/ACP──▶ dev
 将以下提示词直接发送给主代理：
 
 ```text
-把 devin-subagents 装进你这台 harness——一个 stdio MCP server 加一个 skill，两样都要装。源码：https://github.com/Duro02/devin-subagents（本地已有克隆的话直接用）。
+把 devin-subagents-max 装进你这台 harness——一个 stdio MCP server 加一个 skill，两样都要装。源码：https://github.com/ferxal/devin-subagents-max（本地已有克隆的话直接用）。
 
-1. 按你这台 harness 的惯例，注册名为 `devin` 的 stdio MCP server：`npx -y devin-subagents`。
-2. 装 skill：`npx skills add Duro02/devin-subagents -g -a <这台harness>`；不行就把 `skills/devin-subagents/` 复制/软链到它的用户级 skill 目录。
-3. 验证 MCP server 已注册、skill 可见，然后提示我重启/reload harness。
+1. 如果没有本地克隆，先 clone 再 `npm install && npm run build`。
+2. 按你这台 harness 的惯例，注册名为 `devin` 的 stdio MCP server：`node <克隆路径>/dist/index.js`。
+3. 装 skill：`npx skills add ferxal/devin-subagents-max -g -a <这台harness>`；不行就把 `skills/devin-subagents/` 复制/软链到它的用户级 skill 目录。
+4. 验证 MCP server 已注册、skill 可见，然后提示我重启/reload harness。
 ```
 
 ---
