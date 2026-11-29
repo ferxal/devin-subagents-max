@@ -1,10 +1,16 @@
 {
   "name": "devin-subagents",
   "version": "0.5.0",
-  "description": "Expose `devin acp` sessions as lifecycle-managed subagents over MCP (spawn / poll / send / interrupt / resume).",
-  "repository": "github:Duro02/devin-subagents",
+  "description": "Fork of Duro02/devin-subagents: multi-account pool, ACP authenticate handshake, stall watchdog, spawn_many/steer/watch observability tools.",
+  "repository": "github:ferxal/devin-subagents-max",
   "license": "MIT",
-  "keywords": ["mcp", "devin", "acp", "subagent", "agent"],
+  "keywords": [
+    "mcp",
+    "devin",
+    "acp",
+    "subagent",
+    "agent"
+  ],
   "type": "module",
   "bin": {
     "devin-subagents": "dist/index.js"

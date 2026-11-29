@@ -2,6 +2,15 @@
 
 English: [README.md](README.md)
 
+> **[Duro02/devin-subagents](https://github.com/Duro02/devin-subagents) 的 fork**（`devin-subagents-max`）。
+> 在上游基础上新增：
+>
+> - **多账号池**——`accounts` 配置将账号名映射到各自独立的 `devin acp` 进程；`spawn` 按"最少活跃会话优先、并列轮询"自动分配，受 `maxConcurrentPerAccount`（默认 4）限制。凭证支持 `apiKey`/`apiKeyEnv`、`WINDSURF_API_KEY`，或按账号重定向 `APPDATA`/`XDG_DATA_HOME` 到独立 profile 目录。
+> - **显式 ACP `authenticate` 握手**——新版 `devin acp` 在 ACP 模式下忽略本地 CLI 凭证；桥接现在会为每个账号解析 API key（含 `credentials.toml`）并在进程启动后完成认证。
+> - **turn 挂死看门狗**——`turnIdleTimeoutMs`（默认 10 分钟）检测长时间无 `session/update` 活动的 turn，先发 `session/cancel`，仍不结束则本地强制关闭，释放会话与账号并发槽。
+> - **可观测性与干预工具**——`list` 附带每个子代理的 `activity` 活动摘要；`watch` 跨全部子代理长轮询事件流；`steer` 取消当前 turn 并以上下文衔接方式执行新指令；`spawn_many` 单次最多并行派发 32 个会话。
+> - Windows 测试基建修复（清理顺序、EPERM 重试）。
+
 将 `devin acp` 会话暴露为受生命周期管理的 MCP 子代理：支持并发派发、阻塞协同、中途干预、权限裁决与跨进程状态恢复。
 
 ```
@@ -92,14 +101,17 @@ wait("coder-auth", 240000)                # 阻塞直到需要关注
 | 工具 | 说明 |
 | --- | --- |
 | `spawn(name, task, cwd?, mode?, model?)` | 异步启动 Devin 子代理，立即返回 `{status: "running"}` 及分配到的 `account`。 |
+| `spawn_many(tasks)` | 并行批量启动最多 32 个子代理；单个失败不中断整批，全部会话创建完成后返回。 |
 | `wait(name, timeout_ms?)` | 阻塞等待子代理事件（`done`、`report`、`permission`、`timeout`、`stopped`、`dead`、`cancelled`）；`done` 直接附带 `output` 完整文本。 |
 | `send(name, text)` | 追加后续指令。turn 进行中进入 FIFO 队列排队，会话内严格串行执行。 |
+| `steer(name, text)` | 重定向忙碌中的子代理：取消当前 turn 与排队消息，然后以上一条指令作为下一 turn 执行——agent 保留会话上下文，带着新指示继续。空闲会话等同普通 send。 |
 | `poll(name, wait_ms?, since?, detail?, limit?)` | 状态观察：`detail="inspect"`（默认）获取实时快照；`detail="logs"` 分页读取时序事件流。 |
 | `permission(name, optionId?)` | 裁决挂起的权限请求（传入 `optionId` 批准，省略则拒绝）。 |
 | `interrupt(name)` | 中断当前正在执行的 turn（`session/cancel`）并清空待发队列，保留会话。 |
 | `stop(name)` | 中断当前 turn、清空排队消息并将状态置为已停止。 |
 | `resume(name)` | 重新激活已停止、退出或持久化的会话（桥重启后依然可恢复）。 |
-| `list()` | 列出所有活动、已持久化及 agent 侧的会话状态一览。 |
+| `list()` | 列出所有活动、已持久化及 agent 侧的会话状态一览；活动会话附带 `activity` 摘要（当前 turn、活跃工具、最新文本）。 |
+| `watch(timeout_ms?, since?)` | 跨所有子代理的事件长轮询；新事件到达即返回（`since` 传上次的 `newestAt`）。全局监听的对应物是逐会话的 `poll`。 |
 | `set_mode(name, mode)` | 切换会话权限模式（如 `smart`、`bypass`）。 |
 | `models(name?)` | 查询会话当前或桥默认声明的模型与模式能力列表。 |
 | `set_model(name, model)` | 切换空闲会话使用的模型（如 `swe-2-max`、`swe-2-high`）。 |

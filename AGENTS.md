@@ -1,5 +1,7 @@
 # Agent notes
 
+Fork of [Duro02/devin-subagents](https://github.com/Duro02/devin-subagents) (`devin-subagents-max`). Fork additions vs upstream: multi-account pool (`accounts` config → one `devin acp` process per account, auto round-robin under `maxConcurrentPerAccount`), per-account credential resolution + explicit ACP `authenticate` handshake (`src/credentials.ts`), turn stall watchdog (`turnIdleTimeoutMs` → `session/cancel` then force-close), and extra tools `spawn_many` / `steer` / `watch` plus `activity` summaries in `list`.
+
 ## Build & test
 
 - `npm install` once (deps: `@modelcontextprotocol/sdk`, `zod`; dev: `typescript`).
@@ -18,6 +20,8 @@
 - `src/index.ts` — MCP server, tool registration, `inbox` piggyback on every result.
 - `src/controller.ts` — orchestration: account pool (`accounts` config → one `AcpClient`/`devin acp` process each), spawn account pick (fewest active turns, round-robin ties, `maxConcurrentPerAccount` cap, default 4), turn queueing, permission routing.
 - `src/acp.ts` — single-child ACP JSON-RPC client; `session/prompt` intentionally has no RPC timeout.
-- `src/registry.ts` — name→session registry + `.devin-subagents.json` persistence (records `account` per session).
+- `src/registry.ts` — name→session registry + `.devin-subagents.json` persistence (records `account` per session); `onEvent` option feeds the global `watch` stream.
+- `src/credentials.ts` — resolves each account's ACP api key (config `apiKey`/`apiKeyEnv` → env keys → `credentials.toml`).
+- `src/controller.ts` extras: `steer` (queue-replace + cancel → next turn), `watch` (stateless `since`-based long-poll over all sessions' ring buffers), `spawnMany` (≤32 parallel spawns, allSettled), `activitySummary` for `list`, stall sweeper (`checkTurnStalls`).
 - `src/sessiondb.ts` — flips `hidden=1` in each account's `sessions.db` (path resolved per account env).
 - Config is strict-schema JSON only (`devin-subagents.config.json` or `--config`); no env vars are read as bridge settings.

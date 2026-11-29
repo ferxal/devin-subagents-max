@@ -2,6 +2,15 @@
 
 简体中文: [README_zh.md](README_zh.md)
 
+> **Fork of [Duro02/devin-subagents](https://github.com/Duro02/devin-subagents)** (`devin-subagents-max`).
+> Added on top of upstream:
+>
+> - **Multi-account pool** — `accounts` config maps names to per-account `devin acp` processes; `spawn` auto-assigns the least-busy account round-robin under `maxConcurrentPerAccount` (default 4). Credentials via `apiKey`/`apiKeyEnv`, `WINDSURF_API_KEY`, or per-account `APPDATA`/`XDG_DATA_HOME` profile dirs.
+> - **Explicit ACP `authenticate` handshake** — newer `devin acp` builds ignore local CLI credentials in ACP mode; the bridge now resolves each account's API key (`credentials.toml` included) and authenticates per process.
+> - **Turn stall watchdog** — `turnIdleTimeoutMs` (default 10 min) detects turns gone silent (e.g. hung model streams), sends `session/cancel`, then force-closes the turn so sessions and account slots are reclaimed.
+> - **Observability & steering tools** — `list` carries a per-subagent `activity` summary; `watch` long-polls the event stream across all subagents; `steer` cancels a running turn and continues with new instructions in-context; `spawn_many` fans out up to 32 sessions per call.
+> - Windows test-suite fixes (cleanup ordering, EPERM retries).
+
 Expose `devin acp` sessions as lifecycle-managed subagents over MCP: parallel dispatch, blocking coordination, mid-flight steering, permission adjudication, and crash-resilient session persistence.
 
 ```
@@ -92,14 +101,17 @@ wait("coder-auth", 240000)                      # blocks until attention is need
 | Tool | Description |
 | --- | --- |
 | `spawn(name, task, cwd?, mode?, model?)` | Launch a Devin subagent asynchronously; returns `{status: "running"}` immediately plus the assigned `account`. |
+| `spawn_many(tasks)` | Spawn up to 32 subagents in parallel; per-item failures don't abort the batch. Resolves once all sessions launch. |
 | `wait(name, timeout_ms?)` | Block until attention is needed (`done`, `report`, `permission`, `timeout`, `stopped`, `dead`, `cancelled`). On `done`, carries full `output` text. |
 | `send(name, text)` | Append follow-up instructions. Queued FIFO during an active turn; strictly serialized per session. |
+| `steer(name, text)` | Redirect a busy subagent: cancel the in-flight turn and queued messages, then run the new instruction next — the agent keeps its context and continues with the added guidance. Idle sessions get a normal send. |
 | `poll(name, wait_ms?, since?, detail?, limit?)` | Inspect state: `detail="inspect"` (default) for persistent live snapshot; `detail="logs"` for paged chronological event stream. |
 | `permission(name, optionId?)` | Adjudicate a pending permission request (provide `optionId` to approve, omit to deny). |
 | `interrupt(name)` | Cancel the in-flight turn (`session/cancel`) and clear the pending FIFO queue; keeps session intact. |
 | `stop(name)` | Interrupt running turn, clear queue, and mark the session stopped. |
 | `resume(name)` | Re-activate a stopped, dead, or persisted session (survives bridge restarts). |
-| `list()` | List all live, persisted, and agent-side sessions with status. |
+| `list()` | List all live, persisted, and agent-side sessions with status; live subagents include an `activity` summary (current turn, active tools, latest text). |
+| `watch(timeout_ms?, since?)` | Long-poll the event stream across ALL subagents; returns new events as they arrive (`since` = previous `newestAt`). The live-monitoring counterpart to per-session `poll`. |
 | `set_mode(name, mode)` | Switch session permission mode (e.g. `smart`, `bypass`). |
 | `models(name?)` | Query advertised models and modes (session-specific or bridge defaults). |
 | `set_model(name, model)` | Switch the model for an idle session (e.g. `swe-2-max`, `swe-2-high`). |
