@@ -1,6 +1,6 @@
 ---
 name: devin-subagents
-description: Delegate independent implementation/research tasks to Devin subagents through the devin-subagents MCP bridge (spawn/wait/poll/send/interrupt/stop/resume). Use when the user asks for Devin subagents, mentions devin-subagents or spawn/wait, or wants work dispatched to Devin.
+description: Delegate independent implementation/research tasks to Devin subagents through the devin-subagents MCP bridge (spawn/spawn_many/wait/poll/send/steer/interrupt/stop/resume/watch/list). Use when the user asks for Devin subagents, mentions devin-subagents or spawn/wait, or wants work dispatched to Devin.
 ---
 
 # Devin subagents via the devin-subagents MCP
@@ -9,7 +9,7 @@ The `devin` MCP server exposes Devin ACP sessions as subagents. `spawn` is async
 
 ## Core workflow
 
-1. `spawn(name, task, cwd?, mode?, model?)` — returns at once; the subagent works in the background and is auto-assigned to a Devin account (see `account` in the result and in `list`/`poll`). Write the task self-contained: goal, constraints, verification expected. Pass the intended project's absolute `cwd`; an MCP installed through a plugin may itself run from the plugin directory, which is not the desired worktree.
+1. `spawn(name, task, cwd?, mode?, model?)` — returns at once; the subagent works in the background and is auto-assigned to a Devin account (see `account` in the result and in `list`/`poll`). For fan-out, `spawn_many(tasks)` launches a batch in one call. Write the task self-contained: goal, constraints, verification expected. Pass the intended project's absolute `cwd`; an MCP installed through a plugin may itself run from the plugin directory, which is not the desired worktree.
 2. Pick the wait strategy by what **you** have left to do — never probe the harness for its wake semantics:
    - Work remains (other subagents, your own tasks)? Don't freeze the turn: put `wait` in the harness's background-task mechanism if it offers one, or just keep working — pending notices also ride the `inbox` field of every tool result.
    - Nothing left? Call `wait` directly and let it block until a `wake` fires; a frozen turn costs nothing when waiting is all you're doing.
@@ -21,8 +21,8 @@ The `devin` MCP server exposes Devin ACP sessions as subagents. `spawn` is async
    - `report` — the subagent pushed a checkpoint via its `report` tool; see `report.text`. Reports are delivered once each.
    - `permission` — answer with `permission(name, optionId)` using `pendingPermission.options`.
    - `stopped`/`dead` — terminal; `resume(name)` revives (survives bridge restarts).
-4. Steer with `send` (FIFO-queued while a turn runs; starts as the next turn), `interrupt` (cancel current turn, keep session), `stop`/`resume` for lifecycle.
-5. `poll`/`list` are inspection tools, not a waiting mechanism. Reach for them only to diagnose a suspected stall (`pendingPermission`, `activeTools[].elapsedMs`, `lastActivity.elapsedMs`, or `detail="logs"` for the event stream) or to audit what a subagent did — never poll in a loop to wait.
+4. Steer with `send` (FIFO-queued while a turn runs; starts as the next turn), `steer` (cancel current turn + queued messages, then run the new instruction next — the agent keeps context), `interrupt` (cancel current turn, keep session), `stop`/`resume` for lifecycle.
+5. `poll`/`list` are inspection tools, not a waiting mechanism. `list` now carries a per-subagent `activity` summary — the one-call answer to "what is everyone doing". `watch(timeout_ms, since)` long-polls the event stream across ALL subagents for live monitoring. Reach for `poll`/`watch` only to diagnose a suspected stall (`pendingPermission`, `activeTools[].elapsedMs`, `lastActivity.elapsedMs`, or `detail="logs"` for the event stream) or to audit what a subagent did — never poll in a loop to wait.
 
 ## Verify before accepting
 

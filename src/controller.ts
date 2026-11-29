@@ -162,6 +162,8 @@ export class Controller {
   private rrOffset = 0;
   /** sweeper that detects turns gone silent (hung agent streams) */
   private stallTimer?: NodeJS.Timeout;
+  /** blocked watch() callers woken by any appended event */
+  private watchWaiters = new Set<() => void>();
   readonly registry: Registry;
   /** account -> session ids offered to sessionDb but not yet confirmed hidden */
   private hiddenPending = new Map<string, Set<string>>();
@@ -185,6 +187,9 @@ export class Controller {
     this.registry = new Registry(cfg.statePath, {
       bufferCap: cfg.bufferCap,
       onLog: cfg.onLog,
+      onEvent: () => {
+        for (const w of this.watchWaiters) w();
+      },
     });
     for (const [name, launch] of this.accountLaunches()) {
       const client = new AcpClient({
@@ -1095,6 +1100,44 @@ export class Controller {
     };
   }
 
+  /**
+   * Redirect a busy subagent: cancel the in-flight turn, drop queued
+   * messages, and run `text` as the next turn as soon as the cancelled
+   * prompt settles. The agent keeps its session context, so it continues
+   * with the new guidance instead of starting over. On an idle session
+   * this is just a normal send.
+   */
+  steer(name: string, text: string): Json {
+    const s = this.require(name);
+    vText(text, "text");
+    if (s.status === "dead") {
+      throw new Error(`"${name}" is dead; resume it first`);
+    }
+    if (s.status === "stopped") {
+      throw new Error(`"${name}" is stopped; resume it first`);
+    }
+    if (s.status === "starting") {
+      throw new Error(`"${name}" is still starting; wait for spawn to finish`);
+    }
+    const busy =
+      s.status === "running" || s.activeTurn !== 0 || s.configuring;
+    if (!busy) {
+      this.runTurn(s, text);
+      return { name, status: "running", steered: false, turn: s.turnSeq };
+    }
+    const droppedQueue = s.queue.length;
+    s.queue = [text];
+    this.cancelPending(s);
+    this.clientFor(s).cancel(s.sessionId);
+    this.registry.append(name, "steer", { text, droppedQueue });
+    return {
+      name,
+      status: s.status,
+      steered: true,
+      note: "cancel sent — the new instruction runs when the turn settles",
+    };
+  }
+
   async resume(name: string): Promise<Json> {
     const s = this.registry.get(name);
     if (s) {
@@ -1377,8 +1420,155 @@ export class Controller {
     };
   }
 
+  /**
+   * Global event long-poll across every subagent. Returns buffered events
+   * newer than `since` (epoch ms — pass back the previous newestAt) as
+   * soon as any arrive, or an empty timedOut result after `timeoutMs`.
+   * Stateless on the server: concurrent watchers don't interfere.
+   */
+  async watch(timeoutMs = 30_000, since?: number): Promise<Json> {
+    const cap = Math.min(Math.max(timeoutMs, 0), 60_000);
+    const cutoff = since ?? 0;
+    const deadline = Date.now() + cap;
+    for (;;) {
+      const events = this.collectWatchEvents(cutoff);
+      if (events.length > 0) {
+        const newestAt = Math.max(
+          ...events.map((e) => Date.parse(String(e.at))),
+        );
+        return { events, newestAt, timedOut: false };
+      }
+      const remain = deadline - Date.now();
+      if (remain <= 0) {
+        return { events: [], newestAt: cutoff || null, timedOut: true };
+      }
+      await this.waitForEvent(remain);
+    }
+  }
+
+  private collectWatchEvents(cutoffMs: number): Json[] {
+    const out: Json[] = [];
+    for (const name of this.registry.names()) {
+      const s = this.registry.get(name);
+      if (!s) continue;
+      for (const e of s.events) {
+        if (Date.parse(e.at) <= cutoffMs) continue;
+        out.push({
+          name,
+          seq: e.seq,
+          at: e.at,
+          kind: e.kind,
+          data: this.watchEventData(e.data),
+        });
+      }
+    }
+    out.sort((a, b) => Date.parse(String(a.at)) - Date.parse(String(b.at)));
+    return out.slice(0, 500);
+  }
+
+  /** Bound oversized payloads (tool outputs) in the watch stream. */
+  private watchEventData(data: Json): Json {
+    try {
+      const s = JSON.stringify(data);
+      if (s.length <= 4000) return data;
+      return { truncated: true, preview: s.slice(0, 4000) };
+    } catch {
+      return data;
+    }
+  }
+
+  private waitForEvent(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const cb = () => {
+        this.watchWaiters.delete(cb);
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        this.watchWaiters.delete(cb);
+        resolve();
+      }, ms);
+      timer.unref();
+      this.watchWaiters.add(cb);
+    });
+  }
+
+  /**
+   * Spawn a batch of subagents in parallel. Each entry goes through the
+   * normal spawn path (account pick, caps, validation); per-item failures
+   * don't abort the batch. Resolves once every session is launched —
+   * turns themselves keep running in the background.
+   */
+  async spawnMany(
+    tasks: {
+      name: string;
+      task: string;
+      cwd?: string;
+      mode?: string;
+      model?: string;
+    }[],
+  ): Promise<Json> {
+    if (!Array.isArray(tasks) || tasks.length === 0) {
+      throw new Error("tasks must be a non-empty array");
+    }
+    if (tasks.length > 32) {
+      throw new Error("tasks is capped at 32 per call");
+    }
+    const results = await Promise.allSettled(
+      tasks.map((t) => this.spawn(t.name, t.task, t.cwd, t.mode, t.model)),
+    );
+    const rows = results.map((r, i) => {
+      const name = tasks[i]?.name ?? `#${i}`;
+      return r.status === "fulfilled"
+        ? { name, ok: true, ...(r.value as Record<string, unknown>) }
+        : {
+            name,
+            ok: false,
+            error:
+              r.reason instanceof Error ? r.reason.message : String(r.reason),
+          };
+    });
+    return {
+      total: tasks.length,
+      ok: rows.filter((r) => r.ok).length,
+      failed: rows.filter((r) => !r.ok).length,
+      results: rows,
+    };
+  }
+
+  /** Compact "what is it doing" row for list() — snapshot without payloads. */
+  private activitySummary(s: SubSession, now: number): Json {
+    const snap = buildSnapshot(s.obs, now) as {
+      turn?: { n?: number; durationMs?: number | null; stopReason?: string | null } | null;
+      activeTools?: { title?: string; elapsedMs?: number }[];
+      latestText?: { text?: string } | null;
+      currentPlanStep?: { index?: number; total?: number; content?: string } | null;
+      lastActivity?: { elapsedMs?: number } | null;
+    };
+    return {
+      turn: snap.turn
+        ? {
+            n: snap.turn.n,
+            durationMs: snap.turn.durationMs,
+            stopReason: snap.turn.stopReason,
+          }
+        : null,
+      activeTools: (snap.activeTools ?? []).map((t) => ({
+        title: t.title,
+        elapsedMs: t.elapsedMs,
+      })),
+      latestText: snap.latestText?.text?.slice(-200) ?? null,
+      planStep: snap.currentPlanStep
+        ? `${snap.currentPlanStep.index}/${snap.currentPlanStep.total}: ${snap.currentPlanStep.content}`
+        : null,
+      pendingPermission: s.pendingPermission !== undefined,
+      lastActivityAgoMs: snap.lastActivity?.elapsedMs ?? null,
+    };
+  }
+
   async list(): Promise<Json> {
     this.flushHidden();
+    const now = Date.now();
     const live = this.registry.names().map((n) => {
       const s = this.registry.get(n)!;
       return {
@@ -1392,6 +1582,7 @@ export class Controller {
         model: s.currentModel,
         turn: s.turnSeq,
         queued: s.queue.length,
+        activity: this.activitySummary(s, now),
         ...(this.cfg.hideFromSessionList
           ? { hidden: this.hiddenDone.has(s.sessionId) }
           : {}),

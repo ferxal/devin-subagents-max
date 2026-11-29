@@ -84,17 +84,21 @@ interface StateFile {
 export interface RegistryOptions {
   bufferCap?: number;
   onLog?: (line: string) => void;
+  /** fired for every appended event — drives the global watch stream */
+  onEvent?: (name: string, event: BufferedEvent) => void;
 }
 
 export class Registry {
   private sessions = new Map<string, SubSession>();
   private bufferCap: number;
   private onLog?: (line: string) => void;
+  private onEvent?: (name: string, event: BufferedEvent) => void;
 
   constructor(private statePath: string, opts: RegistryOptions = {}) {
     const cap = opts.bufferCap ?? 500;
     this.bufferCap = Number.isFinite(cap) && cap >= 1 ? Math.floor(cap) : 500;
     this.onLog = opts.onLog;
+    this.onEvent = opts.onEvent;
   }
 
   /** sessions persisted by earlier bridge runs, for `resume`. */
@@ -237,6 +241,7 @@ export class Registry {
     // ring buffer (eviction) or on any caller's read cursor (consumption)
     recordObservation(s.obs, kind, data, at, s);
     for (const w of s.waiters) w();
+    this.onEvent?.(name, s.events[s.events.length - 1]);
   }
 
   setPermission(name: string, req: PermissionRequest): void {

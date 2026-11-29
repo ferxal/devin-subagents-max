@@ -1942,3 +1942,91 @@ test("fake-acp: stays alive while stdin is open, exits 0 on close", async (t) =>
   });
   assert.equal(code, 0, "stdin close must shut the fake down cleanly");
 });
+
+test("steer cancels the running turn and runs the new instruction next", async (t) => {
+  const { ctl } = makeCtl(t);
+  await ctl.spawn("sr", "first [[sleep:5000]]");
+  await untilStatus(ctl, "sr", "running");
+  const r = ctl.steer("sr", "steer me please");
+  assert.equal(r.steered, true);
+  const d = await untilDone(ctl, "sr", 8000);
+  assert.equal(d.status, "idle");
+  const kinds = d.events.map((e) => `${e.type}:${e.stopReason ?? ""}`);
+  assert.ok(d.events.some((e) => e.type === "steer"));
+  const ends = d.events.filter((e) => e.type === "turn_end");
+  assert.deepEqual(
+    ends.map((e) => e.stopReason),
+    ["cancelled", "end_turn"],
+  );
+  assert.match(d.text, /fake reply: steer me please/);
+});
+
+test("steer on an idle subagent is a plain send", async (t) => {
+  const { ctl } = makeCtl(t);
+  await ctl.spawn("si", "hello");
+  await untilDone(ctl, "si");
+  const r = ctl.steer("si", "again");
+  assert.equal(r.steered, false);
+  const d = await untilDone(ctl, "si");
+  assert.match(d.text, /fake reply: again/);
+});
+
+test("watch returns buffered events across sessions and honors since", async (t) => {
+  const { ctl } = makeCtl(t);
+  await ctl.spawn("w1", "[[sleep:200]] one");
+  await ctl.spawn("w2", "[[sleep:200]] two");
+  await untilDone(ctl, "w1");
+  await untilDone(ctl, "w2");
+  // everything buffered so far, across both sessions
+  const all = await ctl.watch(0, 0);
+  assert.equal(all.timedOut, false);
+  const names = new Set(all.events.map((e) => e.name));
+  assert.ok(names.has("w1") && names.has("w2"));
+  assert.ok(all.events.some((e) => e.kind === "turn_end"));
+  assert.ok(all.newestAt > 0);
+  // nothing newer than newestAt -> times out empty
+  const none = await ctl.watch(150, all.newestAt);
+  assert.equal(none.timedOut, true);
+  assert.equal(none.events.length, 0);
+  // blocks until a new event lands
+  const pending = ctl.watch(2000, all.newestAt);
+  await sleep(50);
+  ctl.registry.append("w1", "report", { text: "ping" });
+  const got = await pending;
+  assert.equal(got.timedOut, false);
+  assert.ok(got.events.some((e) => e.kind === "report" && e.name === "w1"));
+});
+
+test("spawn_many launches a batch; per-item failures don't abort", async (t) => {
+  const { ctl } = makeCtl(t);
+  const r = await ctl.spawnMany([
+    { name: "b1", task: "[[sleep:50]] a" },
+    { name: "b2", task: "[[sleep:50]] b" },
+    { name: "b3", task: "[[sleep:50]] c" },
+    { name: "b1", task: "dupe" },
+    { name: "bad name!", task: "x" },
+  ]);
+  assert.equal(r.total, 5);
+  assert.equal(r.ok, 3);
+  assert.equal(r.failed, 2);
+  assert.equal(r.results[3].ok, false);
+  assert.equal(r.results[4].ok, false);
+  for (const n of ["b1", "b2", "b3"]) {
+    await untilDone(ctl, n);
+  }
+  assert.equal(ctl.registry.get("b1").status, "idle");
+});
+
+test("list exposes a per-subagent activity summary", async (t) => {
+  const { ctl } = makeCtl(t);
+  await ctl.spawn("act", "[[sleep:400]] working [[activetool]]");
+  await untilStatus(ctl, "act", "running");
+  await sleep(60); // let the tool_call update land
+  const l = await ctl.list();
+  const row = l.subagents.find((s) => s.name === "act");
+  assert.ok(row.activity, "activity summary missing");
+  assert.equal(row.activity.turn.n, 1);
+  assert.ok(row.activity.activeTools.length >= 1);
+  assert.ok(row.activity.lastActivityAgoMs !== null);
+  await untilDone(ctl, "act");
+});

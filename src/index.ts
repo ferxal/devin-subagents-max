@@ -127,6 +127,42 @@ server.registerTool(
 );
 
 server.registerTool(
+  "spawn_many",
+  {
+    title: "Spawn multiple Devin subagents",
+    description:
+      "Spawn a batch of subagents in parallel (max 32). Each entry goes " +
+      "through the normal spawn path — account assignment, concurrency " +
+      "caps and validation apply per item; one failure does not abort " +
+      "the batch. Returns once every session is launched; turns keep " +
+      "running in the background (watch/poll/wait to follow them).",
+    inputSchema: {
+      tasks: z
+        .array(
+          z.object({
+            name: z
+              .string()
+              .min(1)
+              .max(64)
+              .describe("Unique handle for this subagent ([A-Za-z0-9._-])"),
+            task: z.string().min(1).describe("The task prompt for the subagent"),
+            cwd: z
+              .string()
+              .optional()
+              .describe("Absolute working directory (default: bridge cwd)"),
+            mode: z.string().optional().describe("Permission mode override"),
+            model: z.string().optional().describe("Model override"),
+          }),
+        )
+        .min(1)
+        .max(32)
+        .describe("Subagents to spawn"),
+    },
+  },
+  ({ tasks }) => run(() => ctl.spawnMany(tasks)),
+);
+
+server.registerTool(
   "send",
   {
     title: "Send a message to a subagent",
@@ -296,6 +332,24 @@ server.registerTool(
 );
 
 server.registerTool(
+  "steer",
+  {
+    title: "Steer a subagent",
+    description:
+      "Redirect a busy subagent: cancel the in-flight turn and drop queued " +
+      "messages, then run the new instruction as the next turn once the " +
+      "cancelled prompt settles. The agent keeps its session context, so " +
+      "it continues with the added guidance. On an idle subagent this is a " +
+      "normal send.",
+    inputSchema: {
+      name: nameParam,
+      text: z.string().min(1).describe("New instruction for the subagent"),
+    },
+  },
+  ({ name, text }) => run(() => ctl.steer(name, text)),
+);
+
+server.registerTool(
   "stop",
   {
     title: "Stop a subagent",
@@ -323,10 +377,43 @@ server.registerTool(
   "list",
   {
     title: "List subagents",
-    description: "List live, persisted, and agent-side sessions with status.",
+    description:
+      "List live, persisted, and agent-side sessions with status. Live " +
+      "subagents include an 'activity' summary (current turn, active tool " +
+      "calls, latest text) — the one-call answer to 'what is everyone doing'.",
     inputSchema: {},
   },
   () => run(() => ctl.list()),
+);
+
+server.registerTool(
+  "watch",
+  {
+    title: "Watch subagent events",
+    description:
+      "Long-poll the event stream across ALL subagents. Returns buffered " +
+      "events newer than 'since' (epoch ms — pass back the previous " +
+      "newestAt; omit to get everything buffered) as soon as any arrive, " +
+      "or an empty timedOut result after timeout_ms. Events look like " +
+      "{name, seq, at, kind, data}. Call repeatedly for live monitoring; " +
+      "use poll for per-subagent detail.",
+    inputSchema: {
+      timeout_ms: z
+        .number()
+        .int()
+        .min(0)
+        .max(60000)
+        .optional()
+        .describe("Max block time in ms (default 30000, max 60000)"),
+      since: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Only return events newer than this epoch ms"),
+    },
+  },
+  ({ timeout_ms, since }) => run(() => ctl.watch(timeout_ms ?? 30_000, since)),
 );
 
 server.registerTool(
