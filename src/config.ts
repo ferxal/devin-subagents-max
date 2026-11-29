@@ -1,13 +1,16 @@
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 
 /**
- * Bridge configuration: one optional JSON file, no environment variables.
+ * Bridge configuration: one optional JSON file.
  *
  * Resolution order:
  *   1. `--config PATH` (explicit; missing file is an error)
- *   2. `<cwd>/devin-subagents.config.json` when it exists
- *   3. built-in defaults
+ *   2. `DEVIN_SUBAGENTS_CONFIG` env var (missing file is an error)
+ *   3. `<cwd>/devin-subagents.config.json` when it exists
+ *   4. `~/.config/devin-subagents.config.json` when it exists
+ *   5. built-in defaults
  *
  * The file schema is strict: unknown keys and wrong types are rejected.
  * Relative `statePath` (and a relative `command` that contains a path
@@ -166,8 +169,10 @@ export const USAGE = `devin-subagents — Devin ACP sessions as MCP subagents
 
 Usage: node dist/index.js [--config PATH] [--help]
 
-  --config PATH   JSON config file (default: ./${DEFAULT_CONFIG_FILE}
-                  when present, otherwise built-in defaults)
+  --config PATH   JSON config file (default resolution:
+                  $DEVIN_SUBAGENTS_CONFIG, then
+                  ./${DEFAULT_CONFIG_FILE}, then
+                  ~/.config/${DEFAULT_CONFIG_FILE}, then built-in defaults)
   --help          show this text
 
 Config keys (all optional): command, args, statePath, permission
@@ -175,7 +180,8 @@ Config keys (all optional): command, args, statePath, permission
 bufferCap,
 hideFromSessionList, sessionDbPath, reportTool, autoNotify, reportHint,
 accounts, defaultAccount, maxConcurrentPerAccount, apiKey.
-Environment variables are NOT read as bridge settings.
+Only DEVIN_SUBAGENTS_CONFIG is read from the environment (config file
+location); no other environment variables are used as bridge settings.
 `;
 
 function fail(where: string, msg: string): never {
@@ -218,8 +224,23 @@ export function loadBridgeConfig(
     file = path.resolve(cwd, explicit);
     if (!existsSync(file)) fail(file, "file not found");
   } else {
-    const candidate = path.join(cwd, DEFAULT_CONFIG_FILE);
-    if (existsSync(candidate)) file = candidate;
+    const fromEnv = process.env.DEVIN_SUBAGENTS_CONFIG;
+    if (fromEnv) {
+      file = path.resolve(cwd, fromEnv);
+      if (!existsSync(file)) fail(file, "file not found");
+    } else {
+      const candidate = path.join(cwd, DEFAULT_CONFIG_FILE);
+      if (existsSync(candidate)) {
+        file = candidate;
+      } else {
+        const userConfig = path.join(
+          homedir(),
+          ".config",
+          DEFAULT_CONFIG_FILE,
+        );
+        if (existsSync(userConfig)) file = userConfig;
+      }
+    }
   }
 
   const baseDir = file ? path.dirname(file) : cwd;

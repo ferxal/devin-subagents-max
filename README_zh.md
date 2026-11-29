@@ -120,7 +120,7 @@ wait("coder-auth", 240000)                # 阻塞直到需要关注
 
 ## 配置
 
-配置项完全可选。将 `devin-subagents.config.json` 放置在 server 工作目录，或通过 `--config PATH` 显式指定。配置文件采用严格 Schema 校验，存在未知键时启动报错。
+配置项完全可选。配置文件解析顺序：`--config PATH` → `$DEVIN_SUBAGENTS_CONFIG` → `./devin-subagents.config.json` → `~/.config/devin-subagents.config.json` → 内置默认值。配置文件采用严格 Schema 校验，存在未知键时启动报错。除此之外不读取其他环境变量。
 
 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- |

@@ -24,4 +24,4 @@ Fork of [Duro02/devin-subagents](https://github.com/Duro02/devin-subagents) (`de
 - `src/credentials.ts` — resolves each account's ACP api key (config `apiKey`/`apiKeyEnv` → env keys → `credentials.toml`).
 - `src/controller.ts` extras: `steer` (queue-replace + cancel → next turn), `watch` (stateless `since`-based long-poll over all sessions' ring buffers), `spawnMany` (≤32 parallel spawns, allSettled), `activitySummary` for `list`, stall sweeper (`checkTurnStalls`).
 - `src/sessiondb.ts` — flips `hidden=1` in each account's `sessions.db` (path resolved per account env).
-- Config is strict-schema JSON only (`devin-subagents.config.json` or `--config`); no env vars are read as bridge settings.
+- Config is strict-schema JSON only; resolution order `--config` → `DEVIN_SUBAGENTS_CONFIG` env → `./devin-subagents.config.json` → `~/.config/devin-subagents.config.json` → defaults. Only that one env var is read (file location, not settings). Tests redirect `HOME`/`USERPROFILE` to a temp dir so the user-level fallback never sees a real config.

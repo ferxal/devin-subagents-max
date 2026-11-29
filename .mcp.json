@@ -4,9 +4,7 @@
       "cwd": ".",
       "command": "node",
       "args": [
-        "./dist/index.js",
-        "--config",
-        "C:/Users/chenh/.config/devin-subagents.config.json"
+        "./dist/index.js"
       ],
       "enabled": true,
       "startup_timeout_sec": 30

@@ -120,7 +120,7 @@ wait("coder-auth", 240000)                      # blocks until attention is need
 
 ## Configuration
 
-Optional. Place `devin-subagents.config.json` in the server's working directory or specify via `--config PATH`. The configuration schema is strict: unknown keys will cause an error on startup.
+Optional. Config file resolution order: `--config PATH` → `$DEVIN_SUBAGENTS_CONFIG` → `./devin-subagents.config.json` → `~/.config/devin-subagents.config.json` → built-in defaults. The configuration schema is strict: unknown keys will cause an error on startup. No other environment variables are read.
 
 | Key | Default | Description |
 | --- | --- | --- |

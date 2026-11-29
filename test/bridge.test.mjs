@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   mkdtempSync,
+  mkdirSync,
   rmSync,
   writeFileSync,
   readFileSync,
@@ -27,6 +28,12 @@ import {
 } from "../dist/observe.js";
 
 const FAKE = fileURLToPath(new URL("./fake-acp.mjs", import.meta.url));
+
+// isolate the ~/.config/devin-subagents.config.json fallback from the
+// developer's real user config (os.homedir() honors HOME/USERPROFILE)
+const FAKE_HOME = mkdtempSync(path.join(tmpdir(), "subagents-home-"));
+process.env.HOME = FAKE_HOME;
+process.env.USERPROFILE = FAKE_HOME;
 
 function makeCtl(t, opts = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "subagents-test-"));
@@ -646,6 +653,40 @@ test("config: defaults when no file; cwd default file picked up", async (t) => {
   assert.equal(d2.config.model, "swe-2-high");
   assert.equal(d2.config.mode, "smart"); // default
   assert.ok(d2.specified.has("model") && !d2.specified.has("mode"));
+});
+
+test("config: DEVIN_SUBAGENTS_CONFIG and ~/.config fallback", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "subagents-cfg-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // user-level config is picked up when cwd has none
+  const userDir = path.join(FAKE_HOME, ".config");
+  mkdirSync(userDir, { recursive: true });
+  const userFile = path.join(userDir, "devin-subagents.config.json");
+  writeFileSync(userFile, JSON.stringify({ permission: "always" }));
+  t.after(() => rmSync(userFile, { force: true }));
+  const d = loadBridgeConfig([], dir);
+  assert.equal(d.file, userFile);
+  assert.equal(d.config.permission, "always");
+  // env var wins over both cwd and user-level files
+  const envFile = path.join(dir, "env.json");
+  writeFileSync(envFile, JSON.stringify({ permission: "auto" }));
+  process.env.DEVIN_SUBAGENTS_CONFIG = envFile;
+  t.after(() => delete process.env.DEVIN_SUBAGENTS_CONFIG);
+  const d2 = loadBridgeConfig([], dir);
+  assert.equal(d2.file, envFile);
+  assert.equal(d2.config.permission, "auto");
+  // cwd file beats the user-level fallback
+  writeFileSync(
+    path.join(dir, "devin-subagents.config.json"),
+    JSON.stringify({ permission: "operator" }),
+  );
+  delete process.env.DEVIN_SUBAGENTS_CONFIG;
+  const d3 = loadBridgeConfig([], dir);
+  assert.equal(d3.file, path.join(dir, "devin-subagents.config.json"));
+  assert.equal(d3.config.permission, "operator");
+  // a missing env-specified file is an explicit error
+  process.env.DEVIN_SUBAGENTS_CONFIG = path.join(dir, "nope.json");
+  assert.throws(() => loadBridgeConfig([], dir), /not found/);
 });
 
 test("config: --config path, relative statePath resolves vs config dir", async (t) => {

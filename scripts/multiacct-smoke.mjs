@@ -7,10 +7,9 @@ import { Controller } from "../dist/controller.js";
 import { loadBridgeConfig } from "../dist/config.js";
 
 const N = 24;
-const { config } = loadBridgeConfig([
-  "--config",
-  "C:/Users/chenh/.config/devin-subagents.config.json",
-]);
+// config resolves via --config arg, $DEVIN_SUBAGENTS_CONFIG, ./config,
+// then ~/.config/devin-subagents.config.json
+const { config } = loadBridgeConfig(process.argv.slice(2));
 // test-only: auto-approve permissions so turns don't stall on operator mode,
 // and "none" model = each account's agent default (token accounts advertise
 // a different catalog than the main login)
