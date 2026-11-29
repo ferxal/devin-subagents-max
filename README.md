@@ -50,6 +50,8 @@ MCP Host ──stdio/MCP──▶ devin-subagents ──stdio/ACP──▶ devin
    }
    ```
    > **Note**: Config resolution order is `--config PATH` → `$DEVIN_SUBAGENTS_CONFIG` → `./devin-subagents.config.json` → `~/.config/devin-subagents.config.json` → built-in defaults. Place `devin-subagents.config.json` in your project root (see `devin-subagents.config.example.json`), pass `--config /path/to/config.json` in `args`, or set `DEVIN_SUBAGENTS_CONFIG`.
+   >
+   > **Windows hosts that cannot spawn `npx`** (it's a `.cmd` shim): install globally and call node directly — `npm i -g ferx-devin-subagents`, then `"command": "node", "args": ["<npm root -g>/ferx-devin-subagents/dist/index.js", ...]`.
 
 2. **Install Skill**:
    ```bash

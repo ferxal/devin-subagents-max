@@ -50,6 +50,8 @@ MCP 宿主 ──stdio/MCP──▶ devin-subagents ──stdio/ACP──▶ dev
    }
    ```
    > **注意**：配置解析顺序为 `--config PATH` → `$DEVIN_SUBAGENTS_CONFIG` → `./devin-subagents.config.json` → `~/.config/devin-subagents.config.json` → 内置默认值。把 `devin-subagents.config.json` 放在项目根目录（参考 `devin-subagents.config.example.json`），在 `args` 中传 `--config /path/to/config.json`，或设置 `DEVIN_SUBAGENTS_CONFIG`。
+   >
+   > **无法 spawn `npx` 的 Windows 宿主**（`.cmd` shim 问题）：全局安装后直接调 node——`npm i -g ferx-devin-subagents`，然后 `"command": "node", "args": ["<npm root -g>/ferx-devin-subagents/dist/index.js", ...]`。
 
 2. **安装 Skill**：
    ```bash
