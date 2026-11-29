@@ -2,34 +2,44 @@
   "command": "devin",
   "args": ["acp"],
   "statePath": ".devin-subagents.json",
-  "permission": "operator",
-  "mode": "smart",
-  "model": "swe-2-max",
-  "rpcTimeoutMs": 30000,
-  "turnIdleTimeoutMs": 600000,
-  "bufferCap": 500,
-  "hideFromSessionList": true,
-  "sessionDbPath": "/absolute/path/to/sessions.db",
-  "reportTool": true,
-  "autoNotify": true,
-  "reportHint": true,
+  "permission": "auto",
+  "model": "swe-2-flash-medium",
+  "turnIdleTimeoutMs": 300000,
   "maxConcurrentPerAccount": 4,
-  "apiKey": "devin-session-token$...",
   "defaultAccount": "main",
   "accounts": {
-    "main": {},
-    "work": {
-      "env": { "WINDSURF_API_KEY": "..." },
-      "maxConcurrent": 4
+    "main": {
+      "maxConcurrent": 2
     },
-    "apikey": {
-      "apiKey": "devin-session-token$..."
+    "acc1": {
+      "maxConcurrent": 4,
+      "env": {
+        "WINDSURF_API_KEY": "devin-session-token$..."
+      }
     },
-    "personal": {
-      "env": { "APPDATA": "C:/devin-profiles/personal" },
-      "maxConcurrent": 2,
-      "mode": "smart",
-      "model": "swe-2-flash-medium"
+    "acc2": {
+      "maxConcurrent": 4,
+      "env": {
+        "WINDSURF_API_KEY": "devin-session-token$..."
+      }
+    },
+    "acc3": {
+      "maxConcurrent": 4,
+      "env": {
+        "WINDSURF_API_KEY": "devin-session-token$..."
+      }
+    },
+    "acc4": {
+      "maxConcurrent": 4,
+      "env": {
+        "WINDSURF_API_KEY": "devin-session-token$..."
+      }
+    },
+    "acc5": {
+      "maxConcurrent": 4,
+      "env": {
+        "WINDSURF_API_KEY": "devin-session-token$..."
+      }
     }
   }
 }
