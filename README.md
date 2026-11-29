@@ -134,6 +134,8 @@ Optional. Config file resolution order: `--config PATH` → `$DEVIN_SUBAGENTS_CO
 | `turnIdleTimeoutMs` | `600000` | A turn silent this long is cancelled, then force-closed if it still won't settle (`0` disables). Guards against hung agent streams. |
 | `bufferCap` | `500` | Maximum capacity of each session's event ring buffer. |
 | `hideFromSessionList` | `true` | Mark sessions with `hidden=1` in Devin session database to hide from session lists. |
+| `sessionDbPath` | platform data dir | Override path to Devin's `sessions.db` (used for hiding). |
+| `apiKey` | — | API key for the implicit `default` account's ACP `authenticate` handshake. |
 | `reportTool` | `true` | Inject `report(message)` checkpoint tool into subagents. |
 | `autoNotify` | `true` | Automatically enqueue completion and permission events into the `inbox` field. |
 | `reportHint` | `true` | Append a hint to the spawn prompt informing the subagent of the `report` tool. |
@@ -157,7 +159,8 @@ Each entry in `accounts` is an isolated `devin acp` child process — one Devin 
 Credentials per account, either style (or both):
 
 - **`env`** — injected into that account's agent process only. `WINDSURF_API_KEY` (or `DEVIN_API_KEY`) works directly; redirecting `APPDATA` (Windows) / `XDG_DATA_HOME` (Linux/macOS) to a per-account directory gives it an isolated `devin auth login` profile — credentials, session DB and MCP config all stay separate.
-- Per-account `command`/`args`/`sessionDbPath`/`maxConcurrent` overrides are supported; anything omitted falls back to the top-level values (`sessionDbPath` falls back to the account's own data dir, not the global one).
+- **`apiKey`** — sent via the ACP `authenticate` handshake directly; falls back to `WINDSURF_API_KEY`/`DEVIN_API_KEY` in `env`, then the account's own `credentials.toml`.
+- Per-account overrides: `command`, `args`, `sessionDbPath`, `maxConcurrent`, `mode`, `model`, `apiKey`, `env`; anything omitted falls back to the top-level values (`sessionDbPath` falls back to the account's own data dir, not the global one).
 
 Without `accounts`, the bridge behaves exactly as before: a single implicit `default` account from the top-level `command`/`args`. Persisted sessions keep their account across bridge restarts; resuming a session whose account is no longer configured fails with a clear error.
 

@@ -134,6 +134,8 @@ wait("coder-auth", 240000)                # 阻塞直到需要关注
 | `turnIdleTimeoutMs` | `600000` | turn 静默超过该时长会被取消，若仍不结束则强制关闭（`0` 关闭）。防止 agent 流挂死。 |
 | `bufferCap` | `500` | 每个会话事件环形缓冲区的容量上限。 |
 | `hideFromSessionList` | `true` | 在 Devin 会话数据库中标记 `hidden=1`，不出现在会话列表中。 |
+| `sessionDbPath` | 平台数据目录 | 覆盖 Devin `sessions.db` 路径（用于隐藏会话）。 |
+| `apiKey` | — | 隐式 `default` 账号 ACP `authenticate` 握手使用的 API key。 |
 | `reportTool` | `true` | 为子代理注入 `report(message)` 进度汇报工具。 |
 | `autoNotify` | `true` | 完成通知与权限请求事件自动进入 `inbox` 捎带返回。 |
 | `reportHint` | `true` | spawn 时在任务末尾追加提示，告知子代理可以使用 `report` 工具。 |
@@ -157,7 +159,8 @@ wait("coder-auth", 240000)                # 阻塞直到需要关注
 每个账号的凭证，两种方式均可（也可叠加）：
 
 - **`env`** — 只注入该账号的 agent 进程。`WINDSURF_API_KEY`（或 `DEVIN_API_KEY`）可直接使用；将 `APPDATA`（Windows）/ `XDG_DATA_HOME`（Linux/macOS）重定向到每账号独立目录，则该目录充当独立的 `devin auth login` profile——凭证、会话 DB、MCP 配置完全隔离。
-- 每个账号还可单独覆盖 `command`/`args`/`sessionDbPath`/`maxConcurrent`；未写的字段回退到顶层配置（`sessionDbPath` 回退到该账号自己的数据目录，而非全局值）。
+- **`apiKey`** — 直接通过 ACP `authenticate` 握手下发；未配置时回退到 `env` 中的 `WINDSURF_API_KEY`/`DEVIN_API_KEY`，再回退到该账号自己的 `credentials.toml`。
+- 每个账号还可单独覆盖 `command`/`args`/`sessionDbPath`/`maxConcurrent`/`mode`/`model`/`apiKey`/`env`；未写的字段回退到顶层配置（`sessionDbPath` 回退到该账号自己的数据目录，而非全局值）。
 
 不配置 `accounts` 时行为与之前完全一致：由顶层 `command`/`args` 构成单个隐式 `default` 账号。已持久化的会话跨桥重启保留各自账号；若其账号已从配置中移除，`resume` 会给出明确报错。
 

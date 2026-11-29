@@ -9,18 +9,27 @@
   "turnIdleTimeoutMs": 600000,
   "bufferCap": 500,
   "hideFromSessionList": true,
+  "sessionDbPath": "/absolute/path/to/sessions.db",
   "reportTool": true,
   "autoNotify": true,
   "reportHint": true,
   "maxConcurrentPerAccount": 4,
+  "apiKey": "devin-session-token$...",
+  "defaultAccount": "main",
   "accounts": {
+    "main": {},
     "work": {
       "env": { "WINDSURF_API_KEY": "..." },
       "maxConcurrent": 4
     },
+    "apikey": {
+      "apiKey": "devin-session-token$..."
+    },
     "personal": {
-      "env": { "APPDATA": "C:/devin-profiles/personal" }
+      "env": { "APPDATA": "C:/devin-profiles/personal" },
+      "maxConcurrent": 2,
+      "mode": "smart",
+      "model": "swe-2-flash-medium"
     }
-  },
-  "defaultAccount": "work"
+  }
 }
