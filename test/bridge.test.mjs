@@ -2039,7 +2039,8 @@ test("watch returns buffered events across sessions and honors since", async (t)
 });
 
 test("spawn_many launches a batch; per-item failures don't abort", async (t) => {
-  const { ctl } = makeCtl(t);
+  // two accounts => dynamic batch cap 8; the batch itself is 5
+  const { ctl } = makeCtl(t, { accounts: { accA: {}, accB: {} } });
   const r = await ctl.spawnMany([
     { name: "b1", task: "[[sleep:50]] a" },
     { name: "b2", task: "[[sleep:50]] b" },

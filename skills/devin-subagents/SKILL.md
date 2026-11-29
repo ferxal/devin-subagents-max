@@ -1,6 +1,6 @@
 ---
 name: devin-subagents
-description: Delegate independent implementation/research tasks to Devin subagents through the devin-subagents MCP bridge (spawn/spawn_many/wait/poll/send/steer/interrupt/stop/resume/watch/list). Use when the user asks for Devin subagents, mentions devin-subagents or spawn/wait, or wants work dispatched to Devin.
+description: Delegate independent implementation/research tasks to Devin subagents through the devin-subagents MCP bridge (spawn/spawn_many/wait/poll/send/steer/interrupt/stop/resume/watch/list, plus project orchestration tools create_project/create_tasks/integrate). Use when the user asks for Devin subagents, mentions devin-subagents or spawn/wait, or wants work dispatched to Devin.
 ---
 
 # Devin subagents via the devin-subagents MCP
@@ -23,6 +23,10 @@ The `devin` MCP server exposes Devin ACP sessions as subagents. `spawn` is async
    - `stopped`/`dead` — terminal; `resume(name)` revives (survives bridge restarts).
 4. Steer with `send` (FIFO-queued while a turn runs; starts as the next turn), `steer` (cancel current turn + queued messages, then run the new instruction next — the agent keeps context), `interrupt` (cancel current turn, keep session), `stop`/`resume` for lifecycle.
 5. `poll`/`list` are inspection tools, not a waiting mechanism. `list` now carries a per-subagent `activity` summary — the one-call answer to "what is everyone doing". `watch(timeout_ms, since)` long-polls the event stream across ALL subagents for live monitoring. Reach for `poll`/`watch` only to diagnose a suspected stall (`pendingPermission`, `activeTools[].elapsedMs`, `lastActivity.elapsedMs`, or `detail="logs"` for the event stream) or to audit what a subagent did — never poll in a loop to wait.
+
+## Project orchestration (optional)
+
+For multi-task work on a git repo, prefer the orchestrator over bare `spawn_many`: `create_project` once, then `create_tasks` with `dependsOn`/`priority`/`workspaceMode`. Code tasks default to isolated worktrees (`agent/<task>` branch under `.agent-worktrees/`); read-only/research tasks should pass `workspaceMode: "shared"`. The scheduler queues overflow automatically — don't retry `all accounts at concurrency limit` errors, just check `get_scheduler_status()`. Finished worktree tasks land in `review`; inspect with `inspect_integration`, then `approve_integration` + `integrate` (or `reject_integration`). Never merge `agent/*` branches yourself — the bridge owns the merge.
 
 ## Verify before accepting
 

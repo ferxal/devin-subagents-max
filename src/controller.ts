@@ -70,6 +70,10 @@ export interface ControllerConfig {
   autoNotify?: boolean;
   /** append a report-tool usage hint to the spawn task (default true) */
   reportHint?: boolean;
+  /** fired once per settled turn (after activeTurn clears) — orchestrator hook */
+  onTurnEnd?: (name: string, stopReason: string) => void;
+  /** fired whenever a session may have freed an account slot — scheduler pump */
+  onCapacityChange?: () => void;
   onLog?: (line: string) => void;
 }
 
@@ -205,7 +209,10 @@ export class Controller {
       client.onPermissionRequest = (req) => this.handlePermission(client, req);
       // only this account's sessions die with its process — other
       // accounts' agents are independent children
-      client.onAgentExit = (code) => this.registry.markAllDead(code, name);
+      client.onAgentExit = (code) => {
+        this.registry.markAllDead(code, name);
+        this.cfg.onCapacityChange?.();
+      };
       client.onLog =
         cfg.onLog ?? ((line) => process.stderr.write(`[devin] ${line}\n`));
       this.accounts.set(name, { launch, client });
@@ -319,6 +326,34 @@ export class Controller {
       }
     }
     return n;
+  }
+
+  /** Public capacity view for the orchestrator's scheduler. */
+  accountUsage(): { account: string; used: number; cap: number }[] {
+    return [...this.accounts.entries()].map(([account, rt]) => ({
+      account,
+      used: this.activeCount(account),
+      cap: rt.launch.maxConcurrent,
+    }));
+  }
+
+  /** Sessions in starting/running across every account. */
+  activeTotal(): number {
+    let n = 0;
+    for (const account of this.accounts.keys()) n += this.activeCount(account);
+    return n;
+  }
+
+  /** Sum of every account's effective concurrency cap. */
+  totalCapacity(): number {
+    let n = 0;
+    for (const rt of this.accounts.values()) n += rt.launch.maxConcurrent;
+    return n;
+  }
+
+  /** Dynamic spawn_many ceiling: total pool capacity. */
+  maxBatchSize(): number {
+    return Math.max(1, this.totalCapacity());
   }
 
   /**
@@ -556,6 +591,8 @@ export class Controller {
     if (s.activeTurn !== turn) return; // superseded; another path owns status
     s.activeTurn = 0;
     s.stallCancelAt = 0;
+    this.cfg.onTurnEnd?.(s.name, stopReason);
+    this.cfg.onCapacityChange?.();
     if (s.status === "stopped" || s.status === "dead") {
       s.queue = []; // a late settle never runs queued prompts
       return;
@@ -1246,6 +1283,7 @@ export class Controller {
     this.registry.append(name, "stopped", { droppedQueue });
     this.registry.mark(name, "stopped");
     this.registry.persist();
+    this.cfg.onCapacityChange?.();
     return { name, sessionId: s.sessionId, status: "stopped" };
   }
 
@@ -1498,7 +1536,28 @@ export class Controller {
    * normal spawn path (account pick, caps, validation); per-item failures
    * don't abort the batch. Resolves once every session is launched —
    * turns themselves keep running in the background.
+   *
+   * When an Orchestrator is attached the batch becomes scheduler tasks
+   * (dynamic cap = total account capacity; overflow queues instead of
+   * failing). Without one, the ceiling is maxBatchSize() and items beyond
+   * instant capacity fail per-item as before.
    */
+  orchestrator?: {
+    spawnMany(
+      tasks: {
+        name: string;
+        task: string;
+        cwd?: string;
+        mode?: string;
+        model?: string;
+        priority?: number;
+        dependsOn?: string[];
+        workspaceMode?: "worktree" | "shared";
+        projectId?: string;
+      }[],
+    ): Promise<Json>;
+  };
+
   async spawnMany(
     tasks: {
       name: string;
@@ -1506,13 +1565,23 @@ export class Controller {
       cwd?: string;
       mode?: string;
       model?: string;
+      priority?: number;
+      dependsOn?: string[];
+      workspaceMode?: "worktree" | "shared";
+      projectId?: string;
     }[],
   ): Promise<Json> {
     if (!Array.isArray(tasks) || tasks.length === 0) {
       throw new Error("tasks must be a non-empty array");
     }
-    if (tasks.length > 32) {
-      throw new Error("tasks is capped at 32 per call");
+    if (this.orchestrator) {
+      return this.orchestrator.spawnMany(tasks);
+    }
+    const cap = this.maxBatchSize();
+    if (tasks.length > cap) {
+      throw new Error(
+        `tasks is capped at ${cap} per call (total account capacity)`,
+      );
     }
     const results = await Promise.allSettled(
       tasks.map((t) => this.spawn(t.name, t.task, t.cwd, t.mode, t.model)),

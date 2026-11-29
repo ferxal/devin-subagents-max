@@ -8,7 +8,8 @@
 > - **Multi-account pool** — `accounts` config maps names to per-account `devin acp` processes; `spawn` auto-assigns the least-busy account round-robin under `maxConcurrentPerAccount` (default 4). Credentials via `apiKey`/`apiKeyEnv`, `WINDSURF_API_KEY`, or per-account `APPDATA`/`XDG_DATA_HOME` profile dirs.
 > - **Explicit ACP `authenticate` handshake** — newer `devin acp` builds ignore local CLI credentials in ACP mode; the bridge now resolves each account's API key (`credentials.toml` included) and authenticates per process.
 > - **Turn stall watchdog** — `turnIdleTimeoutMs` (default 10 min) detects turns gone silent (e.g. hung model streams), sends `session/cancel`, then force-closes the turn so sessions and account slots are reclaimed.
-> - **Observability & steering tools** — `list` carries a per-subagent `activity` summary; `watch` long-polls the event stream across all subagents; `steer` cancels a running turn and continues with new instructions in-context; `spawn_many` fans out up to 32 sessions per call.
+> - **Observability & steering tools** — `list` carries a per-subagent `activity` summary; `watch` long-polls the event stream across all subagents; `steer` cancels a running turn and continues with new instructions in-context; `spawn_many` fans out per call up to the pool's total capacity.
+> - **Project orchestrator** — register git repos as projects, dispatch dependent task batches through a capacity-aware scheduler into isolated `git worktree`s (branch `agent/<task>`), then review, approve and merge each branch through a semi-automatic integration flow. State survives restarts.
 > - Windows test-suite fixes (cleanup ordering, EPERM retries).
 
 Expose `devin acp` sessions as lifecycle-managed subagents over MCP: parallel dispatch, blocking coordination, mid-flight steering, permission adjudication, and crash-resilient session persistence.
@@ -101,7 +102,7 @@ wait("coder-auth", 240000)                      # blocks until attention is need
 | Tool | Description |
 | --- | --- |
 | `spawn(name, task, cwd?, mode?, model?)` | Launch a Devin subagent asynchronously; returns `{status: "running"}` immediately plus the assigned `account`. |
-| `spawn_many(tasks)` | Spawn up to 32 subagents in parallel; per-item failures don't abort the batch. Resolves once all sessions launch. |
+| `spawn_many(tasks)` | Spawn a batch of subagents in parallel; per-item failures don't abort the batch. The call cap is the account pool's total concurrency (Σ per-account `maxConcurrent`); with the [orchestrator](#project-orchestration) attached, larger batches queue instead of failing. |
 | `wait(name, timeout_ms?)` | Block until attention is needed (`done`, `report`, `permission`, `timeout`, `stopped`, `dead`, `cancelled`). On `done`, carries full `output` text. |
 | `send(name, text)` | Append follow-up instructions. Queued FIFO during an active turn; strictly serialized per session. |
 | `steer(name, text)` | Redirect a busy subagent: cancel the in-flight turn and queued messages, then run the new instruction next — the agent keeps its context and continues with the added guidance. Idle sessions get a normal send. |
@@ -165,6 +166,62 @@ Credentials per account, either style (or both):
 Without `accounts`, the bridge behaves exactly as before: a single implicit `default` account from the top-level `command`/`args`. Persisted sessions keep their account across bridge restarts; resuming a session whose account is no longer configured fails with a clear error.
 
 Full example: `devin-subagents.config.example.json`.
+
+---
+
+## Project orchestration
+
+Beyond ad-hoc `spawn`, the bridge can run a **project-level orchestrator**: register a git repository, create batches of tasks with dependencies, let a capacity-aware scheduler dispatch them into isolated `git worktree`s as account slots free up, and merge each finished branch through a semi-automatic review flow. Subagents never touch the base branch — every merge goes through `approve_integration` + `integrate`.
+
+### Concepts
+
+- **Project** — a registered git repo (`create_project`), optionally with `testCommand`/`buildCommand` executed in each task worktree before review and again in the repo after merge.
+- **Task** — one unit of work: `name` (unique, also the subagent handle), `task` prompt, `projectId`, optional `dependsOn`, `priority`, `workspaceMode`, `mode`/`model`. Statuses: `pending → queued → running → review → integrating → completed`, plus `failed` / `cancelled` / `blocked` (a dependency was cancelled).
+- **Worktree** — `workspaceMode: "worktree"` (default for code) creates `.agent-worktrees/<task>` on branch `agent/<task>`; `"shared"` runs directly in the project dir (research/read-only tasks). Dirty worktree trees are auto-committed before review; worktrees are kept until integration or explicit `cleanup_worktree`.
+- **Scheduler** — a global priority queue gated on live account capacity (Σ free `maxConcurrent` slots). Turn ends and capacity changes pump the queue; dependencies gate dispatch, priorities order it, and `cancel_task` removes queued entries.
+- **Integration** — a finished worktree task lands in `review` with stored check results. `inspect_integration` shows git state/diff/checks; `approve_integration` + `integrate` run `git merge --no-ff` into the base branch then post-merge checks. Conflicts abort the merge and return the task to `review` with the conflicting file list — nothing is force-resolved. `reject_integration` cancels the task but preserves branch and worktree.
+
+All orchestration state persists to `<statePath>.projects.json`; on restart, interrupted tasks are re-queued and worktree mappings are recovered — in-flight turns are never marked complete by a crash.
+
+### Orchestration tools
+
+| Tool | Description |
+| --- | --- |
+| `create_project(id, path, testCommand?, buildCommand?, worktreeDir?)` | Register a git repo as an orchestrated project. |
+| `get_project(id)` | Project git info + task status counts. |
+| `create_tasks(tasks)` | Batch-create tasks with `dependsOn`/`priority`/`workspaceMode`; all-or-nothing validation (duplicate names, unknown deps, cycles rejected). Dependency-free tasks dispatch immediately while capacity lasts. |
+| `get_task(id)` / `list_tasks(projectId?, status?)` | Task detail / filtered task list. |
+| `cancel_task(id, reason?)` | Cancel queued or running tasks; dependents become `blocked`; worktree and partial work are preserved. |
+| `get_scheduler_status()` | Per-account capacity, free slots, and the waiting queue. |
+| `list_worktrees()` / `cleanup_worktree(id, force?, deleteBranch?)` | Inspect or explicitly remove task worktrees (dirty trees and unmerged branches need `force`). |
+| `list_integrations()` / `inspect_integration(id)` | Tasks awaiting merge review, with git/diff/check details. |
+| `approve_integration(id, note?)` / `reject_integration(id, reason)` | Approve or reject a pending merge. |
+| `integrate(id)` | Merge an approved `agent/<task>` branch into the base branch, run post-merge checks, clean up on success. |
+
+### Example: three dependent tasks
+
+```jsonc
+// 1. register the repo once
+create_project({ id: "app", path: "E:/code/my-app", testCommand: "npm test" })
+
+// 2. create a dependency chain — api waits for db-schema, e2e waits for api
+create_tasks({ tasks: [
+  { name: "db-schema",  title: "DB schema",  projectId: "app", priority: 10,
+    task: "Design and implement the database schema migrations." },
+  { name: "api",        title: "API layer",  projectId: "app", dependsOn: ["db-schema"],
+    task: "Implement the REST API on top of the new schema." },
+  { name: "docs-review", projectId: "app", workspaceMode: "shared",
+    task: "Review the public API surface and update docs/ (read-only analysis + doc edits)." },
+]})
+
+// 3. watch progress
+get_scheduler_status()          // capacity + queue
+watch()                         // live event stream
+list_integrations()             // tasks finished and awaiting review
+inspect_integration({ id: "db-schema" })
+approve_integration({ id: "db-schema" })
+integrate({ id: "db-schema" }) // merge --no-ff + post-merge npm test
+```
 
 ---
 

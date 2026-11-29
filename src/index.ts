@@ -10,6 +10,7 @@ import {
 } from "./controller.js";
 import { loadBridgeConfig, USAGE } from "./config.js";
 import { BridgeTaskStore, runTaskWorker } from "./tasks.js";
+import { Orchestrator } from "./orchestrator.js";
 
 function loadConfig(): ControllerConfig {
   const { config, file, specified, help } = loadBridgeConfig(
@@ -34,6 +35,7 @@ function loadConfig(): ControllerConfig {
 
 let ctl: Controller;
 let cfg: ControllerConfig;
+let orch: Orchestrator;
 
 const ok = (v: unknown) => ({
   content: [{ type: "text" as const, text: JSON.stringify(v, null, 2) }],
@@ -131,11 +133,11 @@ server.registerTool(
   {
     title: "Spawn multiple Devin subagents",
     description:
-      "Spawn a batch of subagents in parallel (max 32). Each entry goes " +
-      "through the normal spawn path — account assignment, concurrency " +
-      "caps and validation apply per item; one failure does not abort " +
-      "the batch. Returns once every session is launched; turns keep " +
-      "running in the background (watch/poll/wait to follow them).",
+      "Spawn a batch of subagents. With the orchestrator enabled each " +
+      "entry becomes a scheduled task (default shared workspace; optional " +
+      "projectId/workspaceMode/priority/dependsOn) — capacity is the sum " +
+      "of all account concurrency caps and overflow queues instead of " +
+      "failing. Per-item errors don't abort the batch.",
     inputSchema: {
       tasks: z
         .array(
@@ -155,8 +157,8 @@ server.registerTool(
           }),
         )
         .min(1)
-        .max(32)
-        .describe("Subagents to spawn"),
+        .max(256)
+        .describe("Subagents to spawn (effective cap = total account capacity)"),
     },
   },
   ({ tasks }) => run(() => ctl.spawnMany(tasks)),
@@ -483,9 +485,302 @@ server.registerTool(
   ({ name, model }) => run(() => ctl.setModel(name, model)),
 );
 
+// ------------------------------------------------------------------
+// Project orchestration tools
+// ------------------------------------------------------------------
+
+const projectParams = {
+  id: z
+    .string()
+    .min(1)
+    .max(64)
+    .describe("Project handle ([A-Za-z0-9._-])"),
+  path: z
+    .string()
+    .min(1)
+    .describe("Absolute path inside the project's git repository"),
+  testCommand: z
+    .string()
+    .optional()
+    .describe("Shell command run in each task worktree before review, and in the repo after merge (e.g. 'npm test')"),
+  buildCommand: z
+    .string()
+    .optional()
+    .describe("Shell command run before testCommand (e.g. 'npm run build')"),
+  worktreeDir: z
+    .string()
+    .optional()
+    .describe("Worktree parent dir (default: <repo>/.agent-worktrees)"),
+};
+
+server.registerTool(
+  "create_project",
+  {
+    title: "Register a project for orchestration",
+    description:
+      "Register a git repository as an orchestrated project. Tasks created " +
+      "against it can run in isolated git worktrees (branch agent/<task>) " +
+      "and be merged back through the review flow. Optional test/build " +
+      "commands are executed automatically during review and integration.",
+    inputSchema: projectParams,
+  },
+  ({ id, path: p, testCommand, buildCommand, worktreeDir }) =>
+    run(() =>
+      orch.createProject(id, p, { testCommand, buildCommand, worktreeDir }),
+    ),
+);
+
+server.registerTool(
+  "get_project",
+  {
+    title: "Get project status",
+    description:
+      "Return a registered project's git info plus its tasks' status counts.",
+    inputSchema: { id: z.string().min(1).describe("Project id") },
+  },
+  ({ id }) => run(() => orch.getProject(id)),
+);
+
+const taskInput = z.object({
+  name: z
+    .string()
+    .min(1)
+    .max(64)
+    .describe("Unique task handle — also the subagent name ([A-Za-z0-9._-])"),
+  task: z.string().min(1).describe("The task prompt for the agent"),
+  title: z.string().optional().describe("Human-readable task title"),
+  projectId: z
+    .string()
+    .optional()
+    .describe("Project to run against (required for workspaceMode=worktree)"),
+  cwd: z
+    .string()
+    .optional()
+    .describe("Absolute working dir for shared-mode tasks without a project"),
+  dependsOn: z
+    .array(z.string())
+    .optional()
+    .describe("Task ids that must complete before this one starts"),
+  priority: z
+    .number()
+    .int()
+    .optional()
+    .describe("Higher dispatches first (default 0)"),
+  workspaceMode: z
+    .enum(["worktree", "shared"])
+    .optional()
+    .describe("worktree = isolated git worktree on agent/<name> (default); shared = project dir directly"),
+  mode: z.string().optional().describe("Permission mode override"),
+  model: z.string().optional().describe("Model override"),
+});
+
+server.registerTool(
+  "create_tasks",
+  {
+    title: "Create orchestrated tasks",
+    description:
+      "Create a batch of project tasks with optional dependencies and " +
+      "priorities. Dependency-free tasks dispatch immediately while " +
+      "capacity lasts; the rest queue. All-or-nothing validation: a bad " +
+      "batch (duplicate names, unknown deps, dependency cycles) creates " +
+      "nothing.",
+    inputSchema: { tasks: z.array(taskInput).min(1) },
+  },
+  ({ tasks }) => run(() => orch.createTasks(tasks)),
+);
+
+server.registerTool(
+  "get_task",
+  {
+    title: "Get task details",
+    description:
+      "Full task record: status, dependencies, branch/worktree, review " +
+      "state, check results, errors and timing.",
+    inputSchema: { id: z.string().min(1).describe("Task id") },
+  },
+  ({ id }) => run(() => orch.getTask(id)),
+);
+
+server.registerTool(
+  "list_tasks",
+  {
+    title: "List orchestrated tasks",
+    description:
+      "Tasks with status counts; optionally filter by project or status " +
+      "(pending/queued/running/review/integrating/completed/failed/" +
+      "cancelled/blocked).",
+    inputSchema: {
+      projectId: z.string().optional(),
+      status: z
+        .enum([
+          "pending",
+          "queued",
+          "running",
+          "review",
+          "integrating",
+          "completed",
+          "failed",
+          "cancelled",
+          "blocked",
+        ])
+        .optional(),
+    },
+  },
+  ({ projectId, status }) =>
+    run(() =>
+      orch.listTasks({
+        ...(projectId ? { projectId } : {}),
+        ...(status ? { status } : {}),
+      }),
+    ),
+);
+
+server.registerTool(
+  "cancel_task",
+  {
+    title: "Cancel an orchestrated task",
+    description:
+      "Cancel a task: queued/pending tasks stop immediately; a running " +
+      "task's agent is stopped (its worktree and partial work are kept); " +
+      "review tasks drop the integration request. Dependent tasks become " +
+      "'blocked'.",
+    inputSchema: {
+      id: z.string().min(1).describe("Task id"),
+      reason: z.string().optional().describe("Cancellation reason recorded on the task"),
+    },
+  },
+  ({ id, reason }) => run(() => orch.cancelTask(id, reason)),
+);
+
+server.registerTool(
+  "get_scheduler_status",
+  {
+    title: "Scheduler and capacity status",
+    description:
+      "Account pool capacity (used/total per account), free slots, and " +
+      "the priority queue of waiting tasks.",
+    inputSchema: {},
+  },
+  () => run(() => orch.schedulerStatus()),
+);
+
+server.registerTool(
+  "list_worktrees",
+  {
+    title: "List task worktrees",
+    description:
+      "All worktrees ever created for tasks, with branch, owning task " +
+      "status and on-disk presence. Un-removed worktrees await integration " +
+      "or explicit cleanup.",
+    inputSchema: {},
+  },
+  () => run(() => orch.listWorktrees()),
+);
+
+server.registerTool(
+  "cleanup_worktree",
+  {
+    title: "Remove a task worktree",
+    description:
+      "Explicitly delete a task's git worktree. Refuses dirty trees unless " +
+      "force=true; optionally deletes the agent branch (merged-check " +
+      "unless force). Requires the task to be finished, rejected or in " +
+      "review.",
+    inputSchema: {
+      id: z.string().min(1).describe("Task id"),
+      force: z.boolean().optional().describe("Remove even when dirty / delete unmerged branch"),
+      deleteBranch: z.boolean().optional().describe("Also delete the agent/<id> branch"),
+    },
+  },
+  ({ id, force, deleteBranch }) =>
+    run(() => orch.cleanupWorktree(id, { force, deleteBranch })),
+);
+
+server.registerTool(
+  "list_integrations",
+  {
+    title: "List pending integrations",
+    description:
+      "Tasks finished and awaiting merge review, with approval state and " +
+      "pre-merge check results.",
+    inputSchema: {},
+  },
+  () => run(() => orch.listIntegrations()),
+);
+
+server.registerTool(
+  "inspect_integration",
+  {
+    title: "Inspect a pending integration",
+    description:
+      "Git details for a review task: worktree dirty files, branch commits " +
+      "vs base, diff stat, changed file list, repo root state, stored " +
+      "check results.",
+    inputSchema: { id: z.string().min(1).describe("Task id") },
+  },
+  ({ id }) => run(() => orch.inspectIntegration(id)),
+);
+
+server.registerTool(
+  "approve_integration",
+  {
+    title: "Approve an integration",
+    description:
+      "Mark a review task approved so integrate can merge its branch. " +
+      "Does not merge anything by itself.",
+    inputSchema: {
+      id: z.string().min(1).describe("Task id"),
+      note: z.string().optional().describe("Approval note recorded on the task"),
+    },
+  },
+  ({ id, note }) => run(() => orch.approveIntegration(id, note)),
+);
+
+server.registerTool(
+  "reject_integration",
+  {
+    title: "Reject an integration",
+    description:
+      "Reject a review task's merge request with a reason. The task is " +
+      "cancelled; its branch and worktree are preserved for inspection " +
+      "or a fix-up task.",
+    inputSchema: {
+      id: z.string().min(1).describe("Task id"),
+      reason: z.string().min(1).describe("Why the integration is rejected"),
+    },
+  },
+  ({ id, reason }) => run(() => orch.rejectIntegration(id, reason)),
+);
+
+server.registerTool(
+  "integrate",
+  {
+    title: "Execute an approved integration",
+    description:
+      "Merge an approved task's agent/<id> branch into the project base " +
+      "branch (git merge --no-ff), then run the project's post-merge " +
+      "build/test commands. Requires: task in review + approved, clean " +
+      "project root, repo on the base branch. Conflicts abort the merge " +
+      "and return to review with the conflicting file list — nothing is " +
+      "force-resolved. On success the worktree and branch are cleaned up.",
+    inputSchema: { id: z.string().min(1).describe("Task id") },
+  },
+  ({ id }) => run(() => orch.integrate(id)),
+);
+
 async function main(): Promise<void> {
   cfg = loadConfig();
   ctl = new Controller(cfg);
+  orch = new Orchestrator(ctl, {
+    storePath: `${cfg.statePath}.projects.json`,
+    bridgeCwd: cfg.cwd,
+    onLog: cfg.onLog,
+  });
+  ctl.orchestrator = orch;
+  // turn-end / capacity hooks drive the task state machine and scheduler
+  cfg.onTurnEnd = (name, stopReason) => orch.onTurnEnd(name, stopReason);
+  cfg.onCapacityChange = () => orch.scheduler.pump();
+  orch.reconcileOnLoad();
   const shutdown = () => {
     taskStore.cleanup();
     ctl.close();

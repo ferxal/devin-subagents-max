@@ -8,7 +8,8 @@ English: [README.md](README.md)
 > - **多账号池**——`accounts` 配置将账号名映射到各自独立的 `devin acp` 进程；`spawn` 按"最少活跃会话优先、并列轮询"自动分配，受 `maxConcurrentPerAccount`（默认 4）限制。凭证支持 `apiKey`/`apiKeyEnv`、`WINDSURF_API_KEY`，或按账号重定向 `APPDATA`/`XDG_DATA_HOME` 到独立 profile 目录。
 > - **显式 ACP `authenticate` 握手**——新版 `devin acp` 在 ACP 模式下忽略本地 CLI 凭证；桥接现在会为每个账号解析 API key（含 `credentials.toml`）并在进程启动后完成认证。
 > - **turn 挂死看门狗**——`turnIdleTimeoutMs`（默认 10 分钟）检测长时间无 `session/update` 活动的 turn，先发 `session/cancel`，仍不结束则本地强制关闭，释放会话与账号并发槽。
-> - **可观测性与干预工具**——`list` 附带每个子代理的 `activity` 活动摘要；`watch` 跨全部子代理长轮询事件流；`steer` 取消当前 turn 并以上下文衔接方式执行新指令；`spawn_many` 单次最多并行派发 32 个会话。
+> - **可观测性与干预工具**——`list` 附带每个子代理的 `activity` 活动摘要；`watch` 跨全部子代理长轮询事件流；`steer` 取消当前 turn 并以上下文衔接方式执行新指令；`spawn_many` 单次派发上限为账号池总并发容量。
+> - **项目级编排器**——将 git 仓库注册为项目，依赖感知的任务批次经容量调度器派发到独立 `git worktree`（分支 `agent/<task>`），完成后经半自动审核流程合并回主分支。状态跨重启持久化。
 > - Windows 测试基建修复（清理顺序、EPERM 重试）。
 
 将 `devin acp` 会话暴露为受生命周期管理的 MCP 子代理：支持并发派发、阻塞协同、中途干预、权限裁决与跨进程状态恢复。
@@ -101,7 +102,7 @@ wait("coder-auth", 240000)                # 阻塞直到需要关注
 | 工具 | 说明 |
 | --- | --- |
 | `spawn(name, task, cwd?, mode?, model?)` | 异步启动 Devin 子代理，立即返回 `{status: "running"}` 及分配到的 `account`。 |
-| `spawn_many(tasks)` | 并行批量启动最多 32 个子代理；单个失败不中断整批，全部会话创建完成后返回。 |
+| `spawn_many(tasks)` | 并行批量启动子代理；单个失败不中断整批。单次上限为账号池总并发（各账号 `maxConcurrent` 之和）；接入[编排器](#项目级编排)后更大的批次会排队而非失败。 |
 | `wait(name, timeout_ms?)` | 阻塞等待子代理事件（`done`、`report`、`permission`、`timeout`、`stopped`、`dead`、`cancelled`）；`done` 直接附带 `output` 完整文本。 |
 | `send(name, text)` | 追加后续指令。turn 进行中进入 FIFO 队列排队，会话内严格串行执行。 |
 | `steer(name, text)` | 重定向忙碌中的子代理：取消当前 turn 与排队消息，然后以上一条指令作为下一 turn 执行——agent 保留会话上下文，带着新指示继续。空闲会话等同普通 send。 |
@@ -165,6 +166,62 @@ wait("coder-auth", 240000)                # 阻塞直到需要关注
 不配置 `accounts` 时行为与之前完全一致：由顶层 `command`/`args` 构成单个隐式 `default` 账号。已持久化的会话跨桥重启保留各自账号；若其账号已从配置中移除，`resume` 会给出明确报错。
 
 完整模板参考 `devin-subagents.config.example.json`。
+
+---
+
+## 项目级编排
+
+除了临时 `spawn`，桥接还可以作为**项目级编排器**运行：注册一个 git 仓库，创建带依赖关系的任务批次，由容量感知的调度器在账号槽位空出时把任务派发到隔离的 `git worktree` 中执行，最后通过半自动审核流程把每个完成的分支合并回去。子代理绝不直接改主分支——所有合并都必须经过 `approve_integration` + `integrate`。
+
+### 核心概念
+
+- **项目（Project）**——注册的 git 仓库（`create_project`），可选配置 `testCommand`/`buildCommand`，在每个任务 worktree 审核前以及合并后于仓库中自动执行。
+- **任务（Task）**——一个工作单元：`name`（全局唯一，同时是子代理句柄）、`task` 提示词、`projectId`，可选 `dependsOn`、`priority`、`workspaceMode`、`mode`/`model`。状态流转：`pending → queued → running → review → integrating → completed`，另有 `failed` / `cancelled` / `blocked`（依赖被取消）。
+- **Worktree**——`workspaceMode: "worktree"`（写代码任务默认）在 `.agent-worktrees/<task>` 创建分支 `agent/<task>` 的独立工作区；`"shared"` 直接在项目目录运行（只读研究类任务）。进入 review 前会自动提交 worktree 中的未提交改动；worktree 保留到集成完成或显式 `cleanup_worktree`。
+- **调度器（Scheduler）**——全局优先级队列，以实时账号容量（各账号 `maxConcurrent` 空闲槽之和）为门控。turn 结束与容量变化都会驱动队列；依赖决定何时可派发，优先级决定派发顺序，`cancel_task` 可移除排队任务。
+- **集成（Integration）**——完成的 worktree 任务进入 `review` 并保存检查结果。`inspect_integration` 查看 git 状态/diff/检查结果；`approve_integration` + `integrate` 以 `git merge --no-ff` 合并进基分支并执行合并后检查。冲突会中止合并并回到 `review`，附冲突文件列表——绝不强制解决。`reject_integration` 取消任务但保留分支与 worktree。
+
+所有编排状态持久化到 `<statePath>.projects.json`；重启后被中断的任务会重新排队、worktree 映射可恢复——崩溃绝不会把运行中的任务误标为完成。
+
+### 编排工具
+
+| 工具 | 说明 |
+| --- | --- |
+| `create_project(id, path, testCommand?, buildCommand?, worktreeDir?)` | 将 git 仓库注册为编排项目。 |
+| `get_project(id)` | 项目 git 信息 + 任务状态统计。 |
+| `create_tasks(tasks)` | 批量创建带 `dependsOn`/`priority`/`workspaceMode` 的任务；全量校验（重名、未知依赖、循环依赖整体拒绝）。无依赖任务在容量允许时立即派发。 |
+| `get_task(id)` / `list_tasks(projectId?, status?)` | 任务详情 / 按条件过滤的任务列表。 |
+| `cancel_task(id, reason?)` | 取消排队或运行中的任务；依赖方变为 `blocked`；worktree 与半成品保留。 |
+| `get_scheduler_status()` | 各账号容量、空闲槽位与等待队列。 |
+| `list_worktrees()` / `cleanup_worktree(id, force?, deleteBranch?)` | 查看或显式删除任务 worktree（脏目录与未合并分支需 `force`）。 |
+| `list_integrations()` / `inspect_integration(id)` | 待合并审核的任务及 git/diff/检查详情。 |
+| `approve_integration(id, note?)` / `reject_integration(id, reason)` | 批准或拒绝待合并请求。 |
+| `integrate(id)` | 将已批准的 `agent/<task>` 分支合并进基分支，执行合并后检查，成功后清理。 |
+
+### 示例：三个带依赖的任务
+
+```jsonc
+// 1. 注册仓库（一次性）
+create_project({ id: "app", path: "E:/code/my-app", testCommand: "npm test" })
+
+// 2. 创建依赖链——api 等待 db-schema，e2e 等待 api
+create_tasks({ tasks: [
+  { name: "db-schema",  title: "DB schema",  projectId: "app", priority: 10,
+    task: "Design and implement the database schema migrations." },
+  { name: "api",        title: "API layer",  projectId: "app", dependsOn: ["db-schema"],
+    task: "Implement the REST API on top of the new schema." },
+  { name: "docs-review", projectId: "app", workspaceMode: "shared",
+    task: "Review the public API surface and update docs/ (read-only analysis + doc edits)." },
+]})
+
+// 3. 观察进度
+get_scheduler_status()          // 容量 + 队列
+watch()                         // 实时事件流
+list_integrations()             // 完成待审核的任务
+inspect_integration({ id: "db-schema" })
+approve_integration({ id: "db-schema" })
+integrate({ id: "db-schema" }) // merge --no-ff + 合并后 npm test
+```
 
 ---
 
