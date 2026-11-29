@@ -790,7 +790,11 @@ async function main(): Promise<void> {
   const shutdown = () => {
     taskStore.cleanup();
     ctl.close();
-    process.exit(0);
+    // Defer exit so an in-flight response can flush: some hosts probe with
+    // a short-lived connection that half-closes stdin while still awaiting
+    // its reply — exiting synchronously loses that response.
+    const t = setTimeout(() => process.exit(0), 500);
+    t.unref();
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

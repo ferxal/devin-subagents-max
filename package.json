@@ -1,6 +1,6 @@
 {
   "name": "ferx-devin-subagents",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Fork of Duro02/devin-subagents: multi-account pool, ACP authenticate handshake, stall watchdog, spawn_many/steer/watch tools, and a project orchestrator (git worktrees, dependency-aware task scheduler, semi-auto merge review).",
   "repository": "github:ferxal/devin-subagents-max",
   "license": "MIT",
