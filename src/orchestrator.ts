@@ -404,6 +404,7 @@ export class Orchestrator {
 
     // resolve cwd + worktree
     let cwd: string;
+    let createdWt: { path: string; branch: string } | undefined;
     if (t.workspaceMode === "worktree") {
       if (!project) throw new Error(`task "${taskId}": project missing`);
       const existing = this.store.getWorktree(taskId);
@@ -420,6 +421,7 @@ export class Orchestrator {
         cwd = wt.path;
         t.branch = wt.branch;
         t.worktreePath = wt.path;
+        createdWt = wt;
         this.store.putWorktree({
           taskId,
           path: wt.path,
@@ -432,6 +434,33 @@ export class Orchestrator {
       if (!path.isAbsolute(cwd)) {
         throw new Error(`task "${taskId}": cwd must be absolute, got "${cwd}"`);
       }
+    }
+
+    // cancel_task may have landed during the worktree await — the store
+    // hands out shared records, so re-check before claiming the task
+    if (t.status !== "queued") {
+      // drop the worktree we just created for a task that will never run
+      if (createdWt && project) {
+        const w = this.store.getWorktree(taskId);
+        if (w) {
+          w.removedAt = new Date().toISOString();
+          this.store.putWorktree(w);
+        }
+        try {
+          await this.worktrees.remove(project.gitRoot, createdWt.path, true);
+          await this.worktrees.deleteBranch(
+            project.gitRoot,
+            createdWt.branch,
+            undefined,
+            true,
+          );
+        } catch (e) {
+          this.log(
+            `dispatch "${taskId}": orphan worktree cleanup failed: ${e instanceof Error ? e.message : e}`,
+          );
+        }
+      }
+      return;
     }
 
     t.status = "running";
@@ -459,8 +488,25 @@ export class Orchestrator {
       t.sessionId = s?.sessionId || persisted?.sessionId;
       t.account = s?.account ?? persisted?.account;
       this.store.putTask(t);
+      // cancelled while spawn was in flight: the stop above raced the
+      // session creation, so stop it again now that it exists
+      if (t.cancelRequested) {
+        try {
+          this.ctl.stop(taskId);
+        } catch {
+          /* session may already be gone */
+        }
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      // a cancel that landed mid-dispatch wins over the failure record
+      if (t.cancelRequested) {
+        t.status = "cancelled";
+        t.completedAt = new Date().toISOString();
+        this.store.putTask(t);
+        this.store.reconcile();
+        return;
+      }
       // concurrency-limit races requeue; everything else fails the task
       if (/concurrency limit/.test(msg)) {
         t.status = "queued";
@@ -573,6 +619,7 @@ export class Orchestrator {
       this.store.putTask(t);
       return;
     }
+    const checks: string[] = [];
     const dirty = await dirtyFiles(wtPath);
     if (dirty.length > 0) {
       await git(["add", "-A"], wtPath);
@@ -587,9 +634,14 @@ export class Orchestrator {
         this.store.putTask(t);
         return;
       }
+      // surface exactly what the fallback commit swept in, so the reviewer
+      // can tell agent-committed work from leftover/uncommitted changes
+      const shown = dirty.slice(0, 10).join(", ");
+      checks.push(
+        `auto-commit: ${dirty.length} file(s)${dirty.length > 10 ? ", …" : ""} — ${shown}`,
+      );
       this.log(`task "${t.id}": auto-committed ${dirty.length} file(s)`);
     }
-    const checks: string[] = [];
     for (const [label, cmd] of [
       ["build", project.buildCommand],
       ["test", project.testCommand],
@@ -607,6 +659,14 @@ export class Orchestrator {
       }
     }
     t.checkResult = checks.length ? checks.join("; ") : "no checks configured";
+    if (t.cancelRequested) {
+      // cancel_task landed while the async checks ran — honour it instead
+      // of parking the task in review
+      t.status = "cancelled";
+      t.completedAt = new Date().toISOString();
+      this.store.putTask(t);
+      return;
+    }
     t.status = "review";
     this.store.putTask(t);
   }
@@ -720,6 +780,7 @@ export class Orchestrator {
     const branch = t.branch;
 
     // preconditions: worktree committed, root clean, on base branch
+    let preMergeAutoCommit = 0;
     const wtDirty = await dirtyFiles(t.worktreePath);
     if (wtDirty.length > 0) {
       await git(["add", "-A"], t.worktreePath);
@@ -730,6 +791,10 @@ export class Orchestrator {
       if (c.code !== 0) {
         throw new Error(`cannot commit worktree changes: ${c.stderr.trim()}`);
       }
+      preMergeAutoCommit = wtDirty.length;
+      this.log(
+        `integrate "${t.id}": auto-committed ${wtDirty.length} leftover file(s) before merge`,
+      );
     }
     const rootDirty = await dirtyFiles(root);
     if (rootDirty.length > 0) {
@@ -762,6 +827,7 @@ export class Orchestrator {
           merged: false,
           conflict: true,
           conflicts,
+          preMergeAutoCommit,
           note: "merge aborted; worktree and branch preserved — fix and re-approve",
         };
       }
@@ -783,7 +849,13 @@ export class Orchestrator {
           t.postMergeResult = [...post, tail(r.output, 2000)].join("\n");
           t.completedAt = new Date().toISOString();
           this.store.putTask(t);
-          return { id, merged: true, verified: false, error: t.error };
+          return {
+            id,
+            merged: true,
+            verified: false,
+            error: t.error,
+            preMergeAutoCommit,
+          };
         }
       }
       t.postMergeResult = post.length ? post.join("; ") : "no checks configured";
@@ -817,6 +889,7 @@ export class Orchestrator {
         mergeCommit: t.mergeCommit,
         verified: true,
         worktreeCleaned: cleaned,
+        preMergeAutoCommit,
       };
     } catch (e) {
       t.status = "review";
@@ -858,9 +931,15 @@ export class Orchestrator {
     for (const t of this.store.listTasks()) {
       if (t.status === "running" || t.status === "queued") {
         if (t.status === "running") {
-          t.status = "pending";
-          t.error = "bridge restarted mid-task; re-queued";
-          delete t.startedAt;
+          if (t.cancelRequested) {
+            // a cancel was in flight when the bridge died — don't resurrect it
+            t.status = "cancelled";
+            t.completedAt = new Date().toISOString();
+          } else {
+            t.status = "pending";
+            t.error = "bridge restarted mid-task; re-queued";
+            delete t.startedAt;
+          }
         }
         changed = true;
       } else if (t.status === "integrating") {

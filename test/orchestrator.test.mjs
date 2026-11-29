@@ -438,6 +438,110 @@ test("integrate: reject cancels task but keeps worktree", async (t) => {
   assert.equal(c.removed, true);
 });
 
+test("orchestrator: auto-commit lists swept files in checkResult", async (t) => {
+  const { orch } = makeStack(t);
+  const repo = initRepo(tmp(t, "orch-repo-"));
+  await orch.createProject("p1", repo);
+  const wm = new WorktreeManager();
+  const wt = await wm.create(repo, "sweep");
+  // agent left uncommitted leftovers behind
+  writeFileSync(path.join(wt.path, "leftover.txt"), "partial work\n");
+  writeFileSync(path.join(wt.path, "notes.md"), "agent notes\n");
+  orch.store.putTask({
+    id: "sweep",
+    agentName: "sweep",
+    projectId: "p1",
+    prompt: "work",
+    priority: 0,
+    status: "running",
+    dependsOn: [],
+    workspaceMode: "worktree",
+    branch: "agent/sweep",
+    worktreePath: wt.path,
+    createdAt: new Date().toISOString(),
+  });
+  orch.onTurnEnd("sweep", "end_turn");
+  await until(() => taskStatus(orch, "sweep") === "review", "sweep review");
+  const task = orch.store.getTask("sweep");
+  assert.match(task.checkResult, /auto-commit: 2 file\(s\)/);
+  assert.match(task.checkResult, /leftover\.txt/);
+  assert.match(task.checkResult, /notes\.md/);
+});
+
+test("orchestrator: cancel during post-turn checks lands cancelled, not review", async (t) => {
+  const { orch } = makeStack(t);
+  const repo = initRepo(tmp(t, "orch-repo-"));
+  // slow test command keeps postTurnCheck busy so the cancel lands inside it
+  const slow = `"${process.execPath}" -e "setTimeout(()=>{},1200)"`;
+  await orch.createProject("p1", repo, { testCommand: slow });
+  const wm = new WorktreeManager();
+  const wt = await wm.create(repo, "slowcheck");
+  writeFileSync(path.join(wt.path, "a.txt"), "x\n");
+  git(["add", "-A"], wt.path);
+  git(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "a"], wt.path);
+  orch.store.putTask({
+    id: "slowcheck",
+    agentName: "slowcheck",
+    projectId: "p1",
+    prompt: "work",
+    priority: 0,
+    status: "running",
+    dependsOn: [],
+    workspaceMode: "worktree",
+    branch: "agent/slowcheck",
+    worktreePath: wt.path,
+    createdAt: new Date().toISOString(),
+  });
+  orch.onTurnEnd("slowcheck", "end_turn");
+  await sleep(300); // inside dirtyFiles / testCommand window
+  orch.cancelTask("slowcheck", "user cancel");
+  await until(
+    () => ["cancelled", "review", "failed"].includes(taskStatus(orch, "slowcheck")),
+    "slowcheck settles",
+    30000,
+  );
+  assert.equal(taskStatus(orch, "slowcheck"), "cancelled");
+});
+
+test("orchestrator: cancel during dispatch aborts before spawn, cleans worktree", async (t) => {
+  const { orch, ctl } = makeStack(t);
+  const repo = initRepo(tmp(t, "orch-repo-"));
+  await orch.createProject("p1", repo);
+  orch.createTasks([
+    { name: "racy", task: "work", projectId: "p1", workspaceMode: "worktree" },
+  ]);
+  // dispatch() is suspended inside `git worktree add` — the cancel lands
+  // while the task is still "queued" but its worktree is half-created
+  orch.cancelTask("racy", "cancelled during dispatch");
+  await until(() => taskStatus(orch, "racy") === "cancelled", "racy cancelled");
+  await sleep(400); // let the orphan-cleanup await settle
+  assert.equal(ctl.registry.get("racy"), undefined); // never spawned
+  const wt = orch.store.getWorktree("racy");
+  assert.ok(wt?.removedAt, "worktree record marked removed");
+});
+
+test("orchestrator: restart keeps an in-flight cancel cancelled", async (t) => {
+  const { orch, dir, ctl } = makeStack(t);
+  orch.store.putTask({
+    id: "doomed",
+    agentName: "doomed",
+    prompt: "work",
+    priority: 0,
+    status: "running",
+    cancelRequested: true,
+    startedAt: new Date().toISOString(),
+    dependsOn: [],
+    workspaceMode: "shared",
+    createdAt: new Date().toISOString(),
+  });
+  const orch2 = new Orchestrator(ctl, {
+    storePath: path.join(dir, "projects.json"),
+    bridgeCwd: dir,
+  });
+  orch2.reconcileOnLoad();
+  assert.equal(orch2.store.getTask("doomed").status, "cancelled");
+});
+
 test("orchestrator: restart reconciliation re-queues interrupted tasks", async (t) => {
   const { orch, dir, ctl } = makeStack(t);
   // simulate a task that was running when the bridge died
