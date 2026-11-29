@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -82,10 +83,15 @@ const taskStore = new BridgeTaskStore({
   onLog: (l) => process.stderr.write(`[devin] ${l}\n`),
 });
 
+const require = createRequire(import.meta.url);
+const { version: PKG_VERSION } = require("../package.json") as {
+  version: string;
+};
+
 const server = new McpServer(
   {
     name: "devin-subagents",
-    version: "0.5.0",
+    version: PKG_VERSION,
   },
   {
     // Advertise MCP tasks: on clients that speak the protocol, task-aware
