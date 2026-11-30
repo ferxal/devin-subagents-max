@@ -15,6 +15,8 @@
 //   FAKE_ACP_CFG_DELAY=ms        delay set_config_option responses
 //   FAKE_ACP_CFG_NO_ECHO=1       set_config_option responds {} (no
 //                                configOptions echo -> unconfirmed)
+//   FAKE_ACP_ENV_DUMP=<path>     append {"depth": env} JSONL at startup so
+//                                tests can inspect the child's environment
 //
 // Protocol notes: like real devin, there is NO session/set_model — model
 // changes go through session/set_config_option {configId:"model"} and the
@@ -61,6 +63,18 @@ const CFG_NO_ECHO = process.env.FAKE_ACP_CFG_NO_ECHO === "1";
 // Append {method, params} JSONL for selected RPCs so tests can inspect
 // what the bridge sent (e.g. session/new mcpServers).
 const PARAM_LOG = process.env.FAKE_ACP_PARAM_LOG;
+const ENV_DUMP = process.env.FAKE_ACP_ENV_DUMP;
+if (ENV_DUMP) {
+  try {
+    appendFileSync(
+      ENV_DUMP,
+      JSON.stringify({ depth: process.env.DEVIN_SUBAGENTS_DEPTH ?? null }) +
+        "\n",
+    );
+  } catch {
+    /* test artifact — best effort */
+  }
+}
 const logParams = (method, params) => {
   if (PARAM_LOG) {
     try {

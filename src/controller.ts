@@ -13,6 +13,15 @@ import { Registry, type SubSession } from "./registry.js";
 import { SessionDb } from "./sessiondb.js";
 import { NotifyHub, type MailEntry } from "./notify.js";
 
+/**
+ * Env marker injected into every spawned `devin acp` child. devin CLI
+ * loads the user-scope mcp_config.json inside those sessions too, so a
+ * bridge booted there would re-expose the spawn tools and recurse
+ * without bound — index.ts detects the marker and serves an empty
+ * toolset instead.
+ */
+export const NESTED_DEPTH_ENV = "DEVIN_SUBAGENTS_DEPTH";
+
 export interface ControllerConfig {
   command: string;
   args: string[];
@@ -258,7 +267,7 @@ export class Controller {
       out.set("default", {
         command: this.cfg.command,
         args: this.cfg.args,
-        env: this.cfg.env,
+        env: { ...this.cfg.env, [NESTED_DEPTH_ENV]: "1" },
         // precedence: explicit apiKey > env keys > credentials.toml under
         // the effective data dir (the normal `devin auth login` profile)
         apiKey:
@@ -277,7 +286,9 @@ export class Controller {
       // sessionDbPath describes the *default* data dir — named accounts
       // resolve their own unless they set sessionDbPath explicitly.
       const env =
-        this.cfg.env || a.env ? { ...this.cfg.env, ...a.env } : undefined;
+        this.cfg.env || a.env
+          ? { ...this.cfg.env, ...a.env, [NESTED_DEPTH_ENV]: "1" }
+          : { [NESTED_DEPTH_ENV]: "1" };
       out.set(name, {
         command: a.command ?? this.cfg.command,
         args: a.args ?? this.cfg.args,

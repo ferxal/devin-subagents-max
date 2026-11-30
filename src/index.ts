@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import {
+  ListToolsRequestSchema,
+  type CallToolResult,
+} from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import {
   Controller,
+  NESTED_DEPTH_ENV,
   WAIT_DEFAULT_MS,
   type ControllerConfig,
 } from "./controller.js";
@@ -775,6 +780,33 @@ server.registerTool(
 );
 
 async function main(): Promise<void> {
+  // Nested-instance guard: a `devin acp` child spawned by this bridge
+  // inherits NESTED_DEPTH_ENV, and devin CLI loads the user-scope
+  // mcp_config.json inside that session — booting the full toolset here
+  // would let agents recursively spawn subagents without bound. Serve a
+  // valid but empty MCP server instead: the host connects cleanly and
+  // the agent simply has no devin.* tools.
+  if (process.env[NESTED_DEPTH_ENV]) {
+    // Low-level Server (not McpServer): with zero registered tools the
+    // high-level wrapper never installs a tools/list handler and the host
+    // sees -32601 instead of an empty list.
+    const stub = new Server(
+      { name: "devin-subagents", version: PKG_VERSION },
+      { capabilities: { tools: {} } },
+    );
+    stub.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [],
+    }));
+    await stub.connect(new StdioServerTransport());
+    process.stderr.write(
+      "devin-subagents: nested instance detected — serving empty toolset\n",
+    );
+    process.stdin.on("end", () => {
+      const t = setTimeout(() => process.exit(0), 500);
+      t.unref();
+    });
+    return;
+  }
   cfg = loadConfig();
   ctl = new Controller(cfg);
   orch = new Orchestrator(ctl, {

@@ -2072,3 +2072,19 @@ test("list exposes a per-subagent activity summary", async (t) => {
   assert.ok(row.activity.lastActivityAgoMs !== null);
   await untilDone(ctl, "act");
 });
+
+test("spawned acp children carry the nested-instance env marker", async (t) => {
+  const { ctl, dir } = makeCtl(t, {
+    env: (d) => ({ FAKE_ACP_ENV_DUMP: path.join(d, "env.jsonl") }),
+  });
+  const dump = path.join(dir, "env.jsonl");
+  const r = await ctl.spawn("s", "hi");
+  assert.equal(r.status, "running");
+  await untilDone(ctl, "s");
+  const rows = readFileSync(dump, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  assert.ok(rows.length >= 1, "fake-acp did not dump its env");
+  assert.equal(rows[0].depth, "1");
+});
